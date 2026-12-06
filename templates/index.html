@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{ csrf_token() }}">
 <title>LED Matrix Controller</title>
 <style>
   :root { --bg:#0f172a; --card:#1e293b; --accent:#38bdf8; --text:#e2e8f0; }
@@ -37,6 +38,7 @@
     <div style="display:flex;align-items:center;justify-content:space-between">
       <h1>LED Matrix Controller</h1>
       <div style="display:flex;gap:.5rem;align-items:center">
+        {% if auth_required %}<form action="/logout" method="post"><button type="submit" style="font-size:.85rem;padding:.4rem .7rem;background:#334155;color:#fff;border:none;border-radius:6px;cursor:pointer">&#8999; Logout</button></form>{% endif %}
         <button class="btn-secondary" onclick="document.getElementById('settingsModal').style.display='flex'"
                 style="font-size:.85rem;padding:.4rem .7rem">⚙ Server Settings</button>
         <form action="/reboot" method="post" onsubmit="return confirm('Reboot the Raspberry Pi?')">
@@ -53,6 +55,9 @@
         <div class="flash {{ cat }}">{{ msg }}</div>
       {% endfor %}
     {% endwith %}
+    {% if not auth_required %}
+    <div class="flash error" style="border-left:4px solid #f59e0b">&#9888; No password is set &ndash; anyone on this network can use the UI, and remote power control is disabled. Set <code>LED_WEB_PASSWORD</code> to enable login + power control.</div>
+    {% endif %}
 
     <!-- Live preview -->
     <div class="card">
@@ -173,6 +178,8 @@
             <input type="checkbox" name="images" value="{{ f }}" id="img_{{ loop.index0 }}"
                    {% if f in playlist_state.selected %}checked{% endif %}
                    style="width:1rem;height:1rem;flex-shrink:0">
+            <input type="number" name="order_{{ loop.index0 }}" value="{{ order_map.get(f, '') }}" min="1" step="1"
+                   title="Display order (1 = first)" style="width:46px;padding:.15rem;font-size:.8rem;flex-shrink:0">
             <label for="img_{{ loop.index0 }}" class="renameable" data-folder="uploads" data-name="{{ f }}"
        style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer"
        title="Double-click to rename">{{ f }}</label>
@@ -271,6 +278,57 @@
 </div>
 
 <script>
+  // ===== CSRF: attach the session token to every form on this page =====
+  const CSRF_TOKEN = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
+  function withCsrf(form) {
+    if (!form.querySelector('input[name="_csrf"]')) {
+      const i = document.createElement('input');
+      i.type='hidden'; i.name='_csrf'; i.value=CSRF_TOKEN; form.appendChild(i);
+    }
+    return form;
+  }
+  document.querySelectorAll('form').forEach(withCsrf);
+
+  // ===== Power buttons: grey out (but keep visible) when disabled =====
+  const POWER_ALLOWED = {{ 'true' if power_allowed else 'false' }};
+  if (!POWER_ALLOWED) {
+    document.querySelectorAll('button[type="submit"]').forEach(b => {
+      if (b.textContent.includes('\u21bb') || b.textContent.includes('\u23fb')) {
+        b.disabled = true; b.style.opacity='0.4'; b.style.cursor='not-allowed';
+        b.title = 'Remote power control is disabled. Set LED_WEB_PASSWORD and log in to enable.';
+      }
+    });
+  }
+
+  // ===== Image display order (applies to playback AND stream creation) =====
+  const imgListForm = document.getElementById('playForm');
+  function oRow(cb){ const row=cb.closest('div'); return { cb, order: row.querySelector('input[name^="order_"]') }; }
+  function oRows(){ return [...imgListForm.querySelectorAll('input[name="images"]')].map(oRow); }
+  function oSeq(){
+    return oRows().filter(r=>r.cb.checked && r.order && r.order.value!=='')
+                  .sort((a,b)=>(+a.order.value)-(+b.order.value)).map(r=>r.cb.value);
+  }
+  function oRender(seq){
+    const pos={}; seq.forEach((f,i)=>pos[f]=i+1);
+    oRows().forEach(r=>{ r.order.value = (r.cb.checked && pos[r.cb.value]) ? String(pos[r.cb.value]) : ''; });
+  }
+  function oMove(filename, newPos){
+    let seq=oSeq(); const oldIdx=seq.indexOf(filename); if(oldIdx===-1) return;
+    seq.splice(oldIdx,1);
+    const at=Math.max(0, Math.min(newPos-1, seq.length));
+    seq.splice(at,0,filename); oRender(seq);
+  }
+  oRows().forEach(r=>{
+    if(!r.order) return;
+    r.order.addEventListener('change', ()=>{ const v=parseInt(r.order.value,10); if(v>=1) oMove(r.cb.value, v); });
+    r.cb.addEventListener('change', ()=>{
+      let seq=oSeq();
+      if(r.cb.checked){ if(!seq.includes(r.cb.value)) seq.push(r.cb.value); }
+      else { seq=seq.filter(x=>x!==r.cb.value); }
+      oRender(seq);
+    });
+  });
+
   // Color picker → swatch sync
   function setColor(hex) {
     document.getElementById('colorPicker').value = hex;
@@ -360,6 +418,13 @@
         h2.className = 'injected-img';
         streamForm.appendChild(h2);
       }
+      const orderInput = playForm.querySelector(`input[name="order_${i}"]`);
+      if (orderInput && orderInput.value !== '') {
+        const h3 = document.createElement('input');
+        h3.type = 'hidden'; h3.name = `order_${i}`; h3.value = orderInput.value;
+        h3.className = 'injected-img';
+        streamForm.appendChild(h3);
+      }
     });
     return true;
   }
@@ -390,7 +455,8 @@
         const form = document.createElement('form');
         form.method = 'POST';
         form.action = '/rename_file';
-        form.innerHTML = '<input type="hidden" name="old_name" value="' + oldName + '">' +
+        form.innerHTML = '<input type="hidden" name="_csrf" value="' + CSRF_TOKEN + '">' +
+                         '<input type="hidden" name="old_name" value="' + oldName + '">' +
                          '<input type="hidden" name="new_name" value="' + newName + '">' +
                          '<input type="hidden" name="folder" value="' + folder + '">';
         document.body.appendChild(form);

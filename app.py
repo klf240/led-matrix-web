@@ -436,11 +436,15 @@ def index():
     settings = load_settings()
     autostart = _autostart_enabled()
     playlist_state = _load_playlist_state()
+    # Default display order = the order images are currently selected (file-list order).
+    selected_in_list = [f for f in files if f in playlist_state.get("selected", {})]
+    order_map = {f: i + 1 for i, f in enumerate(selected_in_list)}
     return render_template("index.html", files=files, playlists=playlists,
                            streams=streams, settings=settings,
                            autostart_enabled=autostart,
                            playlist_state=playlist_state,
                            animated_set=animated_set,
+                           order_map=order_map,
                            auth_required=bool(WEB_PASSWORD),
                            power_allowed=bool(WEB_PASSWORD and session.get("authed")),
                            logged_in=bool(session.get("authed")))
@@ -473,6 +477,31 @@ def delete(filename):
     return redirect(url_for("index"))
 
 
+def _ordered_selected(data) -> list:
+    """
+    Return the selected image filenames in the user's chosen display order.
+
+    Each selected row carries an ``order_<idx>`` value (1-based position). We
+    sort by those values; any image without one falls back to its file-list
+    position, so a plain selection (no explicit order) still plays in list order.
+    """
+    images = data.getlist("images")
+    if not images:
+        return []
+    all_files = sorted(f.name for f in UPLOAD_FOLDER.iterdir() if f.is_file() and not f.name.startswith("_"))
+    def key(img):
+        try:
+            idx = all_files.index(img)
+        except ValueError:
+            idx = 0
+        raw = data.get(f"order_{idx}", "")
+        try:
+            return (0, int(float(raw)), img)   # explicit order wins
+        except (ValueError, TypeError):
+            return (1, idx, img)               # fallback: file-list position
+    return sorted(images, key=key)
+
+
 @app.route("/play_images", methods=["POST"])
 def play_images():
     """Play one or more images (playlist)."""
@@ -480,10 +509,11 @@ def play_images():
     data = request.form
     _persist_action(data)
     _save_playlist_state(data)
-    images = request.form.getlist("images")
-    if not images:
+    selected = request.form.getlist("images")
+    if not selected:
         flash("No images selected", "error")
         return redirect(url_for("index"))
+    images = _ordered_selected(data)   # apply the user's display order
 
     # -- validate binary exists ------------------------------------------
     if not LED_IMAGE_VIEWER.exists():
@@ -1003,10 +1033,11 @@ def create_stream():
     for k in data.keys():
         if k.startswith("img_") or k == "images":
             log.info("  %s = %s", k, data.get(k))
-    images = data.getlist("images")
-    if not images:
+    selected = data.getlist("images")
+    if not selected:
         flash("No images selected", "error")
         return redirect(url_for("index"))
+    images = _ordered_selected(data)   # apply the user's display order
 
     name = data.get("stream_name", "").strip() or "playlist"
     # Sanitize name

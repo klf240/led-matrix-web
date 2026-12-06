@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Runtime user content and local state (created at startup)
+uploads/
+playlists/
+settings.json
+playlist_state.json
+
+# Local secrets - NEVER commit
+secrets.env
+
+# OS / editor
+.DS_Store
