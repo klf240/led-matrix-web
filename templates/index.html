@@ -478,11 +478,11 @@
     document.body.appendChild(form); form.submit();
   }
   function doRename(oldName, folder) {
-    const newName = prompt('Rename \' + oldName + '\' to:', oldName);
+    const newName = prompt("Rename '" + oldName + "' to:", oldName);
     if (newName && newName !== oldName) submitForm('/rename_file', {old_name:oldName, new_name:newName, folder:folder});
   }
   function doDelete(name) {
-    if (!confirm('Delete \' + name + '\'? This cannot be undone.')) return;
+    if (!confirm("Delete '" + name + "'? This cannot be undone.")) return;
     submitForm('/delete/' + encodeURIComponent(name), {});
   }
   document.querySelectorAll('button[data-act]').forEach(btn => {
