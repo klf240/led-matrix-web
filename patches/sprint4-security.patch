@@ -1,0 +1,250 @@
+diff --git a/app.py b/app.py
+index 66f0f0e..1c1a849 100644
+--- a/app.py
++++ b/app.py
+@@ -5,9 +5,11 @@ Supports: image viewer, multi-image playlist, scrolling text, solid color, live
+ """
+ 
+ import glob
++import hmac
+ import json
+ import logging
+ import os
++import secrets
+ import shutil
+ import signal
+ import subprocess
+@@ -16,11 +18,85 @@ import threading
+ import time
+ from pathlib import Path
+ from flask import (Flask, render_template, request, redirect, url_for,
+-                   flash, jsonify, send_from_directory)
++                   flash, jsonify, send_from_directory, session)
+ 
+ app = Flask(__name__)
+ app.secret_key = os.environ.get("SECRET_KEY", os.urandom(24))
+ 
++# ---------------------------------------------------------------------------
++# Security / network configuration
++#   LED_WEB_PASSWORD : shared password. When set, the whole UI requires login
++#                      (session cookie) and remote power control is enabled.
++#                      When empty, the UI is open but remote power control stays
++#                      disabled (a safe default on an untrusted LAN).
++#   SECRET_KEY       : signs session cookies. Set a stable value so logins
++#                      survive restarts (random per start otherwise).
++#   LED_WEB_HOST     : bind address (default 0.0.0.0 = reachable on the LAN,
++#                      which is the point of this service).
++#   LED_WEB_PORT     : port (default 8080).
++# ---------------------------------------------------------------------------
++WEB_PASSWORD = os.environ.get("LED_WEB_PASSWORD", "").strip()
++BIND_HOST    = os.environ.get("LED_WEB_HOST", "0.0.0.0")
++try:
++    BIND_PORT    = int(os.environ.get("LED_WEB_PORT", "8080"))
++except ValueError:
++    BIND_PORT    = 8080
++
++
++def _csrf_token() -> str:
++    """Return (and lazily create) the per-session CSRF token."""
++    if "csrf" not in session:
++        session["csrf"] = secrets.token_hex(16)
++    return session["csrf"]
++
++
++@app.context_processor
++def _inject_csrf():
++    return {"csrf_token": _csrf_token}
++
++
++@app.before_request
++def _security_guard():
++    # 1) Authentication gate (active only when a password is configured).
++    if WEB_PASSWORD and not session.get("authed"):
++        if request.path == "/login":
++            return None                       # let the login page through
++        if request.path in ("/status", "/preview.jpg"):
++            return jsonify({"error": "unauthorized"}), 401
++        return redirect(url_for("login", next=request.path))
++
++    # 2) CSRF gate for every state-changing request (login itself is exempt).
++    if request.method == "POST" and request.path != "/login":
++        token    = request.form.get("_csrf") or request.args.get("_csrf") or ""
++        expected = session.get("csrf") or ""
++        if not expected or not hmac.compare_digest(token, expected):
++            return ("Missing or invalid CSRF token", 400)
++
++
++@app.route("/login", methods=["GET", "POST"])
++def login():
++    if not WEB_PASSWORD:
++        return redirect(url_for("index"))
++    if request.method == "POST":
++        pw = request.form.get("password", "")
++        if hmac.compare_digest(pw, WEB_PASSWORD):
++            session["authed"] = True
++            session.pop("csrf", None)         # rotate token on login (anti-fixation)
++            nxt = request.args.get("next") or "/"
++            if not (nxt.startswith("/") and not nxt.startswith("//")):
++                nxt = "/"                     # block open / protocol-relative redirects
++            flash("Logged in", "success")
++            return redirect(nxt)
++        flash("Incorrect password", "error")
++    return render_template("login.html")
++
++
++@app.route("/logout", methods=["GET", "POST"])
++def logout():
++    session.clear()
++    flash("Logged out", "success")
++    return redirect(url_for("login"))
++
+ # ---------------------------------------------------------------------------
+ # Logging – so we can actually see what is happening
+ # ---------------------------------------------------------------------------
+@@ -364,7 +440,10 @@ def index():
+                            streams=streams, settings=settings,
+                            autostart_enabled=autostart,
+                            playlist_state=playlist_state,
+-                           animated_set=animated_set)
++                           animated_set=animated_set,
++                           auth_required=bool(WEB_PASSWORD),
++                           power_allowed=bool(WEB_PASSWORD and session.get("authed")),
++                           logged_in=bool(session.get("authed")))
+ 
+ 
+ @app.route("/upload", methods=["POST"])
+@@ -1017,6 +1096,10 @@ def load_playlist(name):
+ @app.route("/reboot", methods=["POST"])
+ def reboot():
+     """Reboot the Raspberry Pi."""
++    if not (WEB_PASSWORD and session.get("authed")):
++        flash("Remote power control is disabled. Set LED_WEB_PASSWORD and log in to enable it.", "error")
++        return redirect(url_for("index"))
++
+     log.info("Reboot requested via web UI")
+     def _do_reboot():
+         time.sleep(1)
+@@ -1032,6 +1115,10 @@ def reboot():
+ @app.route("/shutdown", methods=["POST"])
+ def shutdown():
+     """Properly shut down the Raspberry Pi."""
++    if not (WEB_PASSWORD and session.get("authed")):
++        flash("Remote power control is disabled. Set LED_WEB_PASSWORD and log in to enable it.", "error")
++        return redirect(url_for("index"))
++
+     log.info("Shutdown requested via web UI")
+     def _do_shutdown():
+         time.sleep(1)
+@@ -1340,4 +1427,4 @@ if __name__ == "__main__":
+         _play_splash()
+     threading.Thread(target=_startup_splash, daemon=True).start()
+ 
+-    app.run(host="0.0.0.0", port=8080, debug=False)
++    app.run(host=BIND_HOST, port=BIND_PORT, debug=False)
+diff --git a/install.sh b/install.sh
+index 75326c0..33c0cac 100644
+--- a/install.sh
++++ b/install.sh
+@@ -101,6 +101,20 @@ ok "Python dependencies installed"
+ 
+ # Create runtime directories
+ mkdir -p "${APP_DIR}/uploads" "${APP_DIR}/playlists"
++# --- local secrets: session key + optional shared password -------------------
++# Kept out of git. Set LED_WEB_PASSWORD to enable login + remote power control.
++if [ ! -f "${APP_DIR}/secrets.env" ]; then
++    SK="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
++    ( umask 077; cat > "${APP_DIR}/secrets.env" <<EOF
++# LED Matrix Web - local secrets (do NOT commit)
++SECRET_KEY=${SK}
++# Set a shared password to enable login + remote power control.
++LED_WEB_PASSWORD=
++EOF
++)
++    info "Created ${APP_DIR}/secrets.env (mode 600) - set LED_WEB_PASSWORD there to secure the UI"
++fi
++
+ 
+ # =============================================================================
+ # Step 4b – Passwordless sudo for matrix utilities
+@@ -132,6 +146,7 @@ User=${USER_NAME}
+ WorkingDirectory=${APP_DIR}
+ Environment=PYTHONUNBUFFERED=1
+ Environment=MATRIX_UTILS_DIR=${MATRIX_UTILS}
++EnvironmentFile=-${APP_DIR}/secrets.env
+ ExecStart=${APP_DIR}/venv/bin/python ${APP_DIR}/app.py
+ Restart=always
+ RestartSec=5
+diff --git a/templates/login.html b/templates/login.html
+new file mode 100644
+index 0000000..6bf3369
+--- /dev/null
++++ b/templates/login.html
+@@ -0,0 +1,35 @@
++<!DOCTYPE html>
++<html lang="en">
++<head>
++<meta charset="UTF-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>Login – LED Matrix Controller</title>
++<style>
++  :root { --bg:#0f172a; --card:#1e293b; --accent:#38bdf8; --text:#e2e8f0; }
++  * { box-sizing:border-box; }
++  body { font-family:system-ui,sans-serif; background:var(--bg); color:var(--text); margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:1rem; }
++  .card { background:var(--card); border-radius:12px; padding:2rem; width:min(360px,90vw); }
++  h1 { margin:0 0 .4rem; font-size:1.3rem; }
++  label { display:block; margin-top:.9rem; font-size:.9rem; opacity:.9; }
++  input { width:100%; padding:.55rem; margin-top:.25rem; border-radius:6px; border:1px solid #334155; background:#0f172a; color:var(--text); }
++  button { margin-top:1.1rem; width:100%; padding:.6rem; border:none; border-radius:6px; cursor:pointer; font-weight:600; background:var(--accent); color:#0f172a; }
++  .flash { padding:.6rem .9rem; border-radius:6px; margin-bottom:.8rem; font-size:.9rem; }
++  .flash.success { background:#14532d; }
++  .flash.error   { background:#7f1d1d; }
++</style>
++</head>
++<body>
++<div class="card">
++  <h1>LED Matrix Controller</h1>
++  <p style="margin:0;font-size:.85rem;opacity:.7">Enter the shared password to continue.</p>
++  {% with messages = get_flashed_messages(with_categories=true) %}
++    {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
++  {% endwith %}
++  <form method="post" action="/login{% if request.args.get('next') %}?next={{ request.args.get('next') | urlencode }}{% endif %}">
++    <label>Password</label>
++    <input type="password" name="password" autofocus autocomplete="current-password">
++    <button type="submit">Log in</button>
++  </form>
++</div>
++</body>
++</html>
+diff --git a/update.sh b/update.sh
+index 045f7c8..443dde8 100755
+--- a/update.sh
++++ b/update.sh
+@@ -169,6 +169,20 @@ fi
+ # Runtime directories
+ # =============================================================================
+ mkdir -p "${APP_DIR}/uploads" "${APP_DIR}/playlists"
++# --- local secrets: session key + optional shared password -------------------
++# Kept out of git. Set LED_WEB_PASSWORD to enable login + remote power control.
++if [ ! -f "${APP_DIR}/secrets.env" ]; then
++    SK="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
++    ( umask 077; cat > "${APP_DIR}/secrets.env" <<EOF
++# LED Matrix Web - local secrets (do NOT commit)
++SECRET_KEY=${SK}
++# Set a shared password to enable login + remote power control.
++LED_WEB_PASSWORD=
++EOF
++)
++    info "Created ${APP_DIR}/secrets.env (mode 600) - set LED_WEB_PASSWORD there to secure the UI"
++fi
++
+ 
+ # =============================================================================
+ # Passwordless sudo for matrix utilities
+@@ -217,6 +231,7 @@ User=${USER_NAME}
+ WorkingDirectory=${APP_DIR}
+ Environment=PYTHONUNBUFFERED=1
+ Environment=MATRIX_UTILS_DIR=${MATRIX_UTILS}
++EnvironmentFile=-${APP_DIR}/secrets.env
+ ExecStart=${APP_DIR}/venv/bin/python ${APP_DIR}/app.py
+ Restart=always
+ RestartSec=5

@@ -101,6 +101,20 @@ ok "Python dependencies installed"
 
 # Create runtime directories
 mkdir -p "${APP_DIR}/uploads" "${APP_DIR}/playlists"
+# --- local secrets: session key + optional shared password -------------------
+# Kept out of git. Set LED_WEB_PASSWORD to enable login + remote power control.
+if [ ! -f "${APP_DIR}/secrets.env" ]; then
+    SK="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    ( umask 077; cat > "${APP_DIR}/secrets.env" <<EOF
+# LED Matrix Web - local secrets (do NOT commit)
+SECRET_KEY=${SK}
+# Set a shared password to enable login + remote power control.
+LED_WEB_PASSWORD=
+EOF
+)
+    info "Created ${APP_DIR}/secrets.env (mode 600) - set LED_WEB_PASSWORD there to secure the UI"
+fi
+
 
 # =============================================================================
 # Step 4b – Passwordless sudo for matrix utilities
@@ -132,6 +146,7 @@ User=${USER_NAME}
 WorkingDirectory=${APP_DIR}
 Environment=PYTHONUNBUFFERED=1
 Environment=MATRIX_UTILS_DIR=${MATRIX_UTILS}
+EnvironmentFile=-${APP_DIR}/secrets.env
 ExecStart=${APP_DIR}/venv/bin/python ${APP_DIR}/app.py
 Restart=always
 RestartSec=5
