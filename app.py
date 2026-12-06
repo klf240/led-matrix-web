@@ -80,26 +80,49 @@ def _discover_matrix_utils() -> Path | None:
     home_candidates += [Path(d) for d in glob.glob("/home/*")]
 
     search_roots = home_candidates + [Path("/usr/local"), Path("/opt")]
+    # Canonical clone dir is "rpi-rgb-led-matrix" (matches the upstream repo name,
+    # and what install.sh/update.sh use). "rgb-led-matrix" is kept as a legacy
+    # fallback so installs made before that rename still resolve without env vars.
+    repo_dirs = ["rpi-rgb-led-matrix", "rgb-led-matrix"]
+
+    # Probing system dirs (/root, other users' homes) can raise PermissionError
+    # for a non-root user; Path.exists()/is_dir() do NOT swallow that. Guard every
+    # probe so discovery degrades to "not found" instead of crashing at import.
+    def _is_dir(p):
+        try:
+            return p.is_dir()
+        except OSError:
+            return False
+
+    def _has_viewer(utils_dir):
+        try:
+            return (utils_dir / "led-image-viewer").is_file()
+        except OSError:
+            return False
+
     for root in search_roots:
-        if not root.is_dir():
+        if not _is_dir(root):
             continue
-        # typical: <root>/rpi-rgb-led-matrix/utils/led-image-viewer
-        candidate = root / "rpi-rgb-led-matrix" / "utils"
-        if (candidate / "led-image-viewer").exists():
-            log.info("Discovered matrix utils at: %s", candidate)
-            return candidate
+        for repo in repo_dirs:             # typical: <root>/<repo>/utils/led-image-viewer
+            candidate = root / repo / "utils"
+            if _has_viewer(candidate):
+                log.info("Discovered matrix utils at: %s", candidate)
+                return candidate
 
     # 4 – slightly deeper search (one level of subdirs under common roots)
     for root in search_roots:
-        if not root.is_dir():
+        if not _is_dir(root):
             continue
-        for subdir in sorted(root.iterdir()):
-            if not subdir.is_dir():
-                continue
-            candidate = subdir / "rpi-rgb-led-matrix" / "utils"
-            if (candidate / "led-image-viewer").exists():
-                log.info("Discovered matrix utils at: %s", candidate)
-                return candidate
+        try:
+            subdirs = sorted(d for d in root.iterdir() if _is_dir(d))
+        except OSError:
+            continue
+        for subdir in subdirs:
+            for repo in repo_dirs:
+                candidate = subdir / repo / "utils"
+                if _has_viewer(candidate):
+                    log.info("Discovered matrix utils at: %s", candidate)
+                    return candidate
 
     log.warning("Could not auto-discover rpi-rgb-led-matrix utils. "
                 "Set MATRIX_UTILS_DIR or add the utils dir to PATH.")
@@ -778,7 +801,7 @@ def _image_display_duration(image_path: str, mode: str, val_str: str) -> float:
     """
     How long one occurrence of this image stays on the panel given the
     per-image mode/val that was used to build the viewer command.
-    - static + delay  : -w<sec>  -> sec (min 1s)
+    - static + delay  : -w<sec>  -> sec (min 0.1s, matching the panel's -w wait)
     - static + loops  : each call shows ~1 second, n calls -> n seconds
     - animated + delay: -t<sec>  -> sec
     - animated + loops: -l<n>    -> n * one-loop duration
@@ -803,7 +826,7 @@ def _image_display_duration(image_path: str, mode: str, val_str: str) -> float:
         except (ValueError, TypeError):
             n = 1
         return float(n)
-    return max(1.0, val)
+    return val if val > 0 else 0.1
 
 
 def _stream_manifest_path(stream_path) -> Path:

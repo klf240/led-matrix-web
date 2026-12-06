@@ -22,7 +22,7 @@ die()   { echo -e "${RED}[FAIL]${NC}  $*" >&2; exit 1; }
 USER_NAME="$(whoami)"
 USER_HOME="$(eval echo "~${USER_NAME}")"
 APP_DIR="${USER_HOME}/led-matrix-web"
-MATRIX_REPO="${USER_HOME}/rgb-led-matrix"
+MATRIX_REPO="${USER_HOME}/rpi-rgb-led-matrix"
 MATRIX_UTILS="${MATRIX_REPO}/utils"
 
 echo ""
