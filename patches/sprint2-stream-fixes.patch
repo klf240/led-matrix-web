@@ -1,0 +1,251 @@
+diff --git a/app.py b/app.py
+index e591f5d..d74f627 100644
+--- a/app.py
++++ b/app.py
+@@ -736,6 +736,9 @@ def delete_stream():
+         path = PLAYLIST_FOLDER / safe_name
+         if path.exists() and path.suffix == ".stream":
+             path.unlink()
++            manifest = _stream_manifest_path(path)
++            if manifest.exists():
++                manifest.unlink()
+             deleted.append(safe_name)
+     if deleted:
+         flash(f"Deleted {len(deleted)} stream(s)", "success")
+@@ -803,52 +806,34 @@ def _image_display_duration(image_path: str, mode: str, val_str: str) -> float:
+     return max(1.0, val)
+ 
+ 
++def _stream_manifest_path(stream_path) -> Path:
++    """Sidecar timing manifest for a .stream file: <name>.stream.json."""
++    return Path(str(stream_path) + ".json")
++
++
+ def _stream_frames(stream_path) -> list:
+     """
+-    Parse a .stream command file into [[image_path, seconds], ...].
+-    Each bare (non-flag) token is one image occurrence; a -w/-t flag applies
+-    to the next occurrence, -l<n> means n natural-length repeats.
++    Return [[source_image_path, seconds_on_panel], ...] for a stream's live
++    preview.
++
++    Real .stream files are BINARY (a header followed by raw pixel frames and
++    per-frame hold times), so their timing cannot be recovered by parsing them
++    as text. Instead we read the sidecar manifest that create_stream() writes
++    next to the stream. If no manifest exists (e.g. a stream created before
++    manifests, or an external one) we return an empty list and the preview
++    falls back to black -- playback of the binary stream itself still works.
+     """
+     frames = []
+     try:
+-        lines = Path(stream_path).read_text().splitlines()
++        data = json.loads(_stream_manifest_path(stream_path).read_text())
++        for entry in data.get("frames", []):
++            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
++                continue
++            frames.append([str(entry[0]), float(entry[1])])
++    except FileNotFoundError:
++        log.info("Preview: no timing manifest for %s -> black preview", stream_path)
+     except Exception as e:
+-        log.warning("Preview: cannot read stream %s: %s", stream_path, e)
+-        return frames
+-    pending_kind, pending_val = None, 0.0
+-    for raw in lines:
+-        tok = raw.strip()
+-        if not tok or tok.startswith("#"):
+-            continue
+-        if tok.startswith("-"):
+-            if len(tok) > 2 and tok[1] in "wtl":
+-                try:
+-                    pending_kind, pending_val = tok[1], float(tok[2:])
+-                except ValueError:
+-                    pass
+-            else:
+-                pending_kind = None     # matrix flag – not per-image
+-            continue
+-        p = Path(tok)
+-        if not p.exists():
+-            continue
+-        loop_s = _loop_seconds(str(p))
+-        if loop_s > 0:                  # animated occurrence
+-            if pending_kind == "t" and pending_val > 0:
+-                dur = pending_val
+-            elif pending_kind == "l":
+-                dur = max(1, int(pending_val)) * loop_s
+-            else:
+-                dur = loop_s
+-        else:                           # static occurrence (~1s each)
+-            if pending_kind in ("w", "t") and pending_val > 0:
+-                dur = pending_val
+-            elif pending_kind == "l":
+-                dur = float(max(1, int(pending_val)))
+-            else:
+-                dur = 1.0
+-        frames.append([str(p), dur])
+-        pending_kind = None
++        log.warning("Preview: cannot read manifest for %s: %s", stream_path, e)
+     return frames
+ 
+ 
+@@ -865,40 +850,46 @@ def _current_frame(frames: list, elapsed: float):
+     return frames[-1][0], frames[-1][1]
+ 
+ 
+-def _calc_delay_repeats(image_path: str, delay_str: str) -> int:
++def _plan_stream_image(img_path: str, mode: str, val_str: str):
+     """
+-    Calculate how many times to repeat an image in a stream to fill a delay.
+-    For animated files: get one-loop duration, compute ceil(delay / duration).
+-    For static images: each repeat shows for ~1 second, so repeats = ceil(delay).
++    Plan how to encode ONE image's timing when creating a binary stream, and
++    what on-panel duration each occurrence will have (for the preview manifest).
++
++    Returns (tokens, occurrences, dur_per_occurrence):
++      tokens               : flag(s) to emit immediately before each occurrence
++                             (e.g. ["-w4"] for a static delay; [] otherwise)
++      occurrences          : how many times to append the image path
++      dur_per_occurrence   : seconds on panel per occurrence
++
++    This mirrors exactly what led-image-viewer bakes into the stream:
++      * static + delay : -w<sec>              -> <sec>  (default 1.5s if unset)
++      * static + loops : N repeats @ default  -> 1.5s each
++      * anim   + delay : ceil(sec/loop) repeats of one natural loop
++      * anim   + loops : N repeats of one natural loop
+     """
+     import math
+     try:
+-        delay = float(delay_str)
++        val = float(val_str)
+     except (ValueError, TypeError):
+-        return 1
++        val = 4.0
+ 
+-    if delay <= 0:
+-        return 1
++    if _is_animated(img_path):
++        loop_s = _loop_seconds(img_path)
++        if loop_s <= 0:                      # degenerate animation; one pass
++            return [], 1, max(1.0, val)
++        if mode == "loops":
++            n = max(1, int(val))
++            return [], n, loop_s
++        # delay: fill with whole natural loops (each occurrence = one loop)
++        n = max(1, math.ceil(val / loop_s))
++        return [], n, loop_s
+ 
+-    try:
+-        from PIL import Image as PILImage
+-        with PILImage.open(image_path) as im:
+-            n_frames = getattr(im, "n_frames", 1)
+-            if n_frames > 1:
+-                # Animated file - sum all frame durations (in ms)
+-                total_ms = 0
+-                for frame in range(n_frames):
+-                    im.seek(frame)
+-                    dur = im.info.get("duration", 100)
+-                    total_ms += dur
+-                loop_seconds = total_ms / 1000.0
+-                if loop_seconds > 0:
+-                    return max(1, math.ceil(delay / loop_seconds))
+-            # Static image - each repeat displays for ~1 second
+-            return max(1, math.ceil(delay))
+-    except Exception as e:
+-        log.warning("Could not read duration for %s: %s", image_path, e)
+-        return 1
++    # static image
++    if mode == "loops":
++        n = max(1, int(val))
++        return [], n, 1.5                    # upstream default wait per occurrence
++    dur = max(0.1, val)                      # exact delay via -w (honored on create)
++    return [f"-w{dur:g}"], 1, dur
+ 
+ 
+ @app.route("/create_stream", methods=["POST"])
+@@ -919,6 +910,7 @@ def create_stream():
+     # Sanitize name
+     name = "".join(c for c in name if c.isalnum() or c in "-_").lower() or "playlist"
+     out_path = PLAYLIST_FOLDER / f"{name}.stream"
++    manifest_path = Path(str(out_path) + ".json")   # timing manifest for the live preview
+ 
+     if not LED_IMAGE_VIEWER.exists():
+         flash("led-image-viewer not found – cannot create stream", "error")
+@@ -932,6 +924,7 @@ def create_stream():
+         cmd.append("-C")
+ 
+     all_files = sorted(f.name for f in UPLOAD_FOLDER.iterdir() if f.is_file() and not f.name.startswith("_"))
++    frames = []   # [[source_image_path, seconds_on_panel], ...] for the preview manifest
+     for img in images:
+         try:
+             idx = all_files.index(img)
+@@ -941,32 +934,46 @@ def create_stream():
+         val = data.get(f"img_val_{idx}", "4")
+         img_path = str(UPLOAD_FOLDER / img)
+ 
+-        if mode == "loops":
+-            # Repeat the image N times in the stream
+-            try:
+-                repeats = max(1, int(val))
+-            except (ValueError, TypeError):
+-                repeats = 1
+-        else:
+-            # Delay mode: figure out how many full loops fill the delay
+-            repeats = _calc_delay_repeats(img_path, val)
+-
+-        for _ in range(repeats):
++        # Encode this image's timing in the binary stream AND record the
++        # matching on-panel duration for the live preview. The two must agree:
++        #   static + delay -> -w<sec> (honored at create time), shown <sec>
++        #   static + loops -> N repeats at the viewer's default wait (1.5s)
++        #   anim   + delay -> ceil(sec / loop) repeats, each one natural loop
++        #   anim   + loops -> N repeats, each one natural loop
++        tokens, occurrences, dur = _plan_stream_image(img_path, mode, val)
++        for _ in range(occurrences):
++            cmd.extend(tokens)
+             cmd.append(img_path)
++            frames.append([img_path, dur])
+ 
+     log.info("Creating stream: %s", " ".join(cmd))
+     try:
+         result = subprocess.run(cmd, capture_output=True, timeout=120)
+-        if result.returncode == 0:
++        if result.returncode == 0 and out_path.exists():
++            # Record the exact per-frame on-panel timing so the live preview
++            # can be rendered from the source images in sync with playback.
++            manifest = {
++                "name": name,
++                "center": bool(data.get("center")),
++                "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
++                "frames": frames,
++            }
++            manifest_path.write_text(json.dumps(manifest, indent=2))
+             size_kb = out_path.stat().st_size // 1024
+             flash(f"Stream '{name}.stream' created ({size_kb} KB)", "success")
+         else:
++            if manifest_path.exists():
++                manifest_path.unlink()   # drop stale preview data
+             err = result.stderr.decode(errors="replace").strip()[:300]
+             flash(f"Stream creation failed: {err}", "error")
+     except subprocess.TimeoutExpired:
++        if manifest_path.exists():
++            manifest_path.unlink()
+         flash("Stream creation timed out (120s limit)", "error")
+     except Exception as e:
+         log.exception("Stream creation failed")
++        if manifest_path.exists():
++            manifest_path.unlink()
+         flash(f"Failed: {e}", "error")
+     return redirect(url_for("index"))
+ 
+@@ -1062,6 +1069,12 @@ def rename_file():
+         return redirect(url_for("index"))
+ 
+     old_path.rename(new_path)
++    # keep the stream timing manifest in sync with a renamed .stream file
++    if folder_type == "playlists" and safe_old.endswith(".stream"):
++        old_manifest = _stream_manifest_path(old_path)
++        new_manifest = _stream_manifest_path(new_path)
++        if old_manifest.exists() and not new_manifest.exists():
++            old_manifest.rename(new_manifest)
+     log.info("Renamed %s/%s -> %s", folder_type, safe_old, safe_new)
+     flash(f"Renamed to '{safe_new}'", "success")
+     return redirect(url_for("index"))
