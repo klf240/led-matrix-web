@@ -243,7 +243,6 @@ DEFAULT_SETTINGS = {
     "solid_color":         "#00ff00",
     "center":              True,
     "wait":                "4",
-    "loop":                "0",
     "text":                "Hello from the Pi!",
     "speed":               "15",
     "direction":           "right-left",
@@ -461,8 +460,12 @@ def upload():
         return redirect(url_for("index"))
     if f and allowed_file(f.filename):
         name = Path(f.filename).name
-        f.save(UPLOAD_FOLDER / name)
-        flash(f"Uploaded {name}", "success")
+        dest = UPLOAD_FOLDER / name
+        if dest.exists():
+            flash(f"'{name}' already exists - delete or rename it first, then upload.", "error")
+        else:
+            f.save(dest)
+            flash(f"Uploaded {name}", "success")
     else:
         flash("Unsupported file type", "error")
     return redirect(url_for("index"))
@@ -586,7 +589,6 @@ def play_images():
                 "images": [str(UPLOAD_FOLDER / i) for i in images],
                 "frames": frames,
                 "wait": float(data.get("wait", 4) or 4),
-                "loop": int(data.get("loop", 0) or 0),
                 "center": bool(data.get("center")),
                 "start_time": time.time(),
             })

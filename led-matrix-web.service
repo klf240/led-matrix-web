@@ -1,14 +1,22 @@
+# LED Matrix Web Controller - systemd unit (REFERENCE / TEMPLATE)
+#
+# install.sh and update.sh generate the authoritative per-user unit at
+# /etc/systemd/system/led-matrix-web.service with your real user + paths.
+# Use this file only as a reference, or copy it and adjust the /home/pi paths.
+
 [Unit]
 Description=LED Matrix Web Controller
 After=network.target
 
 [Service]
 Type=simple
-User=root
+User=pi
 WorkingDirectory=/home/pi/led-matrix-web
 Environment=PYTHONUNBUFFERED=1
 # Point to where you built rpi-rgb-led-matrix (adjust path as needed)
 Environment=MATRIX_UTILS_DIR=/home/pi/rpi-rgb-led-matrix/utils
+# Local secrets: SECRET_KEY + optional LED_WEB_PASSWORD (created by install.sh)
+EnvironmentFile=-/home/pi/led-matrix-web/secrets.env
 ExecStart=/home/pi/led-matrix-web/venv/bin/python app.py
 Restart=always
 RestartSec=5

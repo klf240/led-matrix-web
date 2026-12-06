@@ -1,0 +1,63 @@
+diff --git a/app.py b/app.py
+index f949b57..11633a7 100644
+--- a/app.py
++++ b/app.py
+@@ -243,7 +243,6 @@ DEFAULT_SETTINGS = {
+     "solid_color":         "#00ff00",
+     "center":              True,
+     "wait":                "4",
+-    "loop":                "0",
+     "text":                "Hello from the Pi!",
+     "speed":               "15",
+     "direction":           "right-left",
+@@ -461,8 +460,12 @@ def upload():
+         return redirect(url_for("index"))
+     if f and allowed_file(f.filename):
+         name = Path(f.filename).name
+-        f.save(UPLOAD_FOLDER / name)
+-        flash(f"Uploaded {name}", "success")
++        dest = UPLOAD_FOLDER / name
++        if dest.exists():
++            flash(f"'{name}' already exists - delete or rename it first, then upload.", "error")
++        else:
++            f.save(dest)
++            flash(f"Uploaded {name}", "success")
+     else:
+         flash("Unsupported file type", "error")
+     return redirect(url_for("index"))
+@@ -586,7 +589,6 @@ def play_images():
+                 "images": [str(UPLOAD_FOLDER / i) for i in images],
+                 "frames": frames,
+                 "wait": float(data.get("wait", 4) or 4),
+-                "loop": int(data.get("loop", 0) or 0),
+                 "center": bool(data.get("center")),
+                 "start_time": time.time(),
+             })
+diff --git a/led-matrix-web.service b/led-matrix-web.service
+index 86be7eb..7d8df73 100644
+--- a/led-matrix-web.service
++++ b/led-matrix-web.service
+@@ -1,14 +1,22 @@
++# LED Matrix Web Controller - systemd unit (REFERENCE / TEMPLATE)
++#
++# install.sh and update.sh generate the authoritative per-user unit at
++# /etc/systemd/system/led-matrix-web.service with your real user + paths.
++# Use this file only as a reference, or copy it and adjust the /home/pi paths.
++
+ [Unit]
+ Description=LED Matrix Web Controller
+ After=network.target
+ 
+ [Service]
+ Type=simple
+-User=root
++User=pi
+ WorkingDirectory=/home/pi/led-matrix-web
+ Environment=PYTHONUNBUFFERED=1
+ # Point to where you built rpi-rgb-led-matrix (adjust path as needed)
+ Environment=MATRIX_UTILS_DIR=/home/pi/rpi-rgb-led-matrix/utils
++# Local secrets: SECRET_KEY + optional LED_WEB_PASSWORD (created by install.sh)
++EnvironmentFile=-/home/pi/led-matrix-web/secrets.env
+ ExecStart=/home/pi/led-matrix-web/venv/bin/python app.py
+ Restart=always
+ RestartSec=5
