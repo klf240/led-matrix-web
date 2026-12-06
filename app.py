@@ -35,7 +35,40 @@ app.secret_key = os.environ.get("SECRET_KEY", os.urandom(24))
 #                      which is the point of this service).
 #   LED_WEB_PORT     : port (default 8080).
 # ---------------------------------------------------------------------------
-WEB_PASSWORD = os.environ.get("LED_WEB_PASSWORD", "").strip()
+SECRETS_FILE = Path(__file__).resolve().parent / "secrets.env"
+
+def _secret_from_file(key: str) -> str:
+    """Read KEY from secrets.env (fallback when the env var isn't set, e.g. a direct run)."""
+    try:
+        for line in SECRETS_FILE.read_text().splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, _, v = s.partition("=")
+            if k.strip() == key:
+                return v.strip()
+    except FileNotFoundError:
+        pass
+    return ""
+
+def _write_secret_to_file(key: str, value: str):
+    """Set KEY=value in secrets.env, preserving every other line; create the file (mode 600) if missing."""
+    existing = SECRETS_FILE.read_text().splitlines() if SECRETS_FILE.exists() else []
+    out, found = [], False
+    for line in existing:
+        t = line.strip()
+        if t and not t.startswith("#") and "=" in t and t.partition("=")[0].strip() == key:
+            out.append(f"{key}={value}")
+            found = True
+        else:
+            out.append(line)
+    if not found:
+        out.append(f"{key}={value}")
+    fd = os.open(str(SECRETS_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write("\n".join(out).rstrip() + "\n")
+
+WEB_PASSWORD = os.environ.get("LED_WEB_PASSWORD", "").strip() or _secret_from_file("LED_WEB_PASSWORD")
 BIND_HOST    = os.environ.get("LED_WEB_HOST", "0.0.0.0")
 try:
     BIND_PORT    = int(os.environ.get("LED_WEB_PORT", "8080"))
@@ -96,6 +129,36 @@ def logout():
     session.clear()
     flash("Logged out", "success")
     return redirect(url_for("login"))
+
+
+@app.route("/set_password", methods=["POST"])
+def set_password():
+    """Set (open mode) or change (authenticated) the shared web password."""
+    global WEB_PASSWORD
+    current = request.form.get("current", "")
+    new     = request.form.get("new", "").strip()
+    confirm = request.form.get("confirm", "")
+
+    # If a password is already set, the caller must prove they know it.
+    if WEB_PASSWORD and not hmac.compare_digest(current, WEB_PASSWORD):
+        flash("Current password is incorrect.", "error")
+        return redirect(url_for("index"))
+
+    if len(new) < 4:
+        flash("New password must be at least 4 characters.", "error")
+        return redirect(url_for("index"))
+    if any(c in new for c in "\n\r"):
+        flash("Password cannot contain line breaks.", "error")
+        return redirect(url_for("index"))
+    if new != confirm:
+        flash("New password and confirmation do not match.", "error")
+        return redirect(url_for("index"))
+
+    _write_secret_to_file("LED_WEB_PASSWORD", new)   # persist (survives restart)
+    WEB_PASSWORD = new                               # apply immediately (no restart needed)
+    log.info("Web password updated via settings UI")
+    flash("Password updated.", "success")
+    return redirect(url_for("index"))
 
 # ---------------------------------------------------------------------------
 # Logging – so we can actually see what is happening

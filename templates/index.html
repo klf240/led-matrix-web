@@ -160,6 +160,27 @@
         </label>
         <button type="submit" class="btn-secondary" style="margin-top:.3rem;font-size:.8rem;padding:.2rem .5rem">Save</button>
       </form>
+
+      <!-- Web password -->
+      <hr style="margin:.9rem 0 .5rem;border:none;border-top:1px solid #334155">
+      <h3 style="font-size:1rem;margin-bottom:.3rem">&#128274; Web password</h3>
+      {% if auth_required %}
+        <p style="font-size:.85rem;opacity:.8;margin-bottom:.5rem">A password is currently set. Enter it to change the password.</p>
+      {% else %}
+        <p style="font-size:.85rem;opacity:.8;margin-bottom:.5rem">No password is set (open mode). Set one to secure the UI and enable remote power control.</p>
+      {% endif %}
+      <form action="/set_password" method="post">
+        {% if auth_required %}
+        <label>Current password</label>
+        <input type="password" name="current" required autocomplete="current-password" style="width:100%;box-sizing:border-box">
+        {% endif %}
+        <label>New password</label>
+        <input type="password" name="new" required minlength="4" autocomplete="new-password" style="width:100%;box-sizing:border-box">
+        <label>Confirm new password</label>
+        <input type="password" name="confirm" required autocomplete="new-password" style="width:100%;box-sizing:border-box">
+        <button class="btn-secondary" type="submit" style="margin-top:.4rem" onclick="return confirm('Set / change the web password?')">&#128272; Set / change password</button>
+      </form>
+
     </div>
     </div>
 
