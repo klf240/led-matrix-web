@@ -328,7 +328,6 @@ display_state = {
     "images": [],         # list of file paths for image mode
     "frames": [],         # [[path, seconds_on_panel], ...] in display order
     "wait": 4.0,          # seconds between images (fallback when no frames)
-    "loop": 0,            # 0 = forever
     "center": True,
     "text": "",
     "speed": 15,
