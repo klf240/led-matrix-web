@@ -1,0 +1,47 @@
+diff --git a/app.py b/app.py
+index 14f0753..4adc179 100644
+--- a/app.py
++++ b/app.py
+@@ -500,8 +500,16 @@ def index():
+     # Default display order = the order images are currently selected (file-list order).
+     selected_in_list = [f for f in files if f in playlist_state.get("selected", {})]
+     order_map = {f: i + 1 for i, f in enumerate(selected_in_list)}
++    # Preview box aspect ratio = panel (cols*chain : rows) from saved settings
++    try:
++        _pr = max(1, int(settings.get("led_rows", 64) or 64))
++        _pc = max(1, int(settings.get("led_cols", 64) or 64)) * max(1, int(settings.get("led_chain", 1) or 1))
++    except (ValueError, TypeError):
++        _pr, _pc = 64, 64
++    preview_aspect = f"{_pc} / {_pr}"
+     return render_template("index.html", files=files, playlists=playlists,
+                            streams=streams, settings=settings,
++                           preview_aspect=preview_aspect,
+                            autostart_enabled=autostart,
+                            playlist_state=playlist_state,
+                            animated_set=animated_set,
+diff --git a/templates/index.html b/templates/index.html
+index cc3dca2..c9bd4cd 100644
+--- a/templates/index.html
++++ b/templates/index.html
+@@ -27,9 +27,8 @@
+   .flash { padding:.7rem 1rem; border-radius:6px; margin-bottom:1rem; }
+   .flash.success { background:#14532d; }
+   .flash.error   { background:#7f1d1d; }
+-  .preview { display:block; margin:0 auto; width:auto; height:auto;
+-             max-width:100%; max-height:512px; border-radius:8px;
+-             background:#000; image-rendering:pixelated; }
++  .preview { display:block; margin:0 auto; background:#000;
++             border-radius:8px; image-rendering:pixelated; object-fit:contain; }
+   .file-list { max-height:220px; overflow:auto; }
+   .file-list label { display:flex; align-items:center; gap:.5rem; }
+   .row { display:grid; grid-template-columns:1fr 1fr; gap:.8rem; }
+@@ -68,7 +67,8 @@
+     <!-- Live preview -->
+     <div class="card">
+       <h2>Live Preview</h2>
+-      <img id="preview" class="preview" src="/preview.jpg" alt="preview">
++      <img id="preview" class="preview" src="/preview.jpg" alt="preview"
++           style="width:100%; aspect-ratio: {{ preview_aspect }};">
+       <p style="font-size:.8rem;opacity:.7">Live preview – updates every 0.5 s</p>
+     </div>
+ 

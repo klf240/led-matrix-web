@@ -500,8 +500,16 @@ def index():
     # Default display order = the order images are currently selected (file-list order).
     selected_in_list = [f for f in files if f in playlist_state.get("selected", {})]
     order_map = {f: i + 1 for i, f in enumerate(selected_in_list)}
+    # Preview box aspect ratio = panel (cols*chain : rows) from saved settings
+    try:
+        _pr = max(1, int(settings.get("led_rows", 64) or 64))
+        _pc = max(1, int(settings.get("led_cols", 64) or 64)) * max(1, int(settings.get("led_chain", 1) or 1))
+    except (ValueError, TypeError):
+        _pr, _pc = 64, 64
+    preview_aspect = f"{_pc} / {_pr}"
     return render_template("index.html", files=files, playlists=playlists,
                            streams=streams, settings=settings,
+                           preview_aspect=preview_aspect,
                            autostart_enabled=autostart,
                            playlist_state=playlist_state,
                            animated_set=animated_set,

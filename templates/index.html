@@ -27,9 +27,8 @@
   .flash { padding:.7rem 1rem; border-radius:6px; margin-bottom:1rem; }
   .flash.success { background:#14532d; }
   .flash.error   { background:#7f1d1d; }
-  .preview { display:block; margin:0 auto; width:auto; height:auto;
-             max-width:100%; max-height:512px; border-radius:8px;
-             background:#000; image-rendering:pixelated; }
+  .preview { display:block; margin:0 auto; background:#000;
+             border-radius:8px; image-rendering:pixelated; object-fit:contain; }
   .file-list { max-height:220px; overflow:auto; }
   .file-list label { display:flex; align-items:center; gap:.5rem; }
   .row { display:grid; grid-template-columns:1fr 1fr; gap:.8rem; }
@@ -68,7 +67,8 @@
     <!-- Live preview -->
     <div class="card">
       <h2>Live Preview</h2>
-      <img id="preview" class="preview" src="/preview.jpg" alt="preview">
+      <img id="preview" class="preview" src="/preview.jpg" alt="preview"
+           style="width:100%; aspect-ratio: {{ preview_aspect }};">
       <p style="font-size:.8rem;opacity:.7">Live preview – updates every 0.5 s</p>
     </div>
 
