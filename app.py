@@ -502,14 +502,19 @@ def index():
     order_map = {f: i + 1 for i, f in enumerate(selected_in_list)}
     # Preview box aspect ratio = panel (cols*chain : rows) from saved settings
     try:
-        _pr = max(1, int(settings.get("led_rows", 64) or 64))
-        _pc = max(1, int(settings.get("led_cols", 64) or 64)) * max(1, int(settings.get("led_chain", 1) or 1))
+        _rows  = max(1, int(settings.get("led_rows", 64) or 64))
+        _cols  = max(1, int(settings.get("led_cols", 64) or 64))
+        _chain = max(1, int(settings.get("led_chain", 1) or 1))
     except (ValueError, TypeError):
-        _pr, _pc = 64, 64
-    preview_aspect = f"{_pc} / {_pr}"
+        _rows, _cols, _chain = 64, 64, 1
+    _pc = _cols * _chain
+    preview_aspect = f"{_pc} / {_rows}"
+    preview_label = (f"Panel: {_cols} cols \u00d7 {_rows} rows, \u00d7{_chain} chain "
+                    f"\u2192 {_pc}:{_rows} ({_pc/_rows:.2f}:1)")
     return render_template("index.html", files=files, playlists=playlists,
                            streams=streams, settings=settings,
                            preview_aspect=preview_aspect,
+                           preview_label=preview_label,
                            autostart_enabled=autostart,
                            playlist_state=playlist_state,
                            animated_set=animated_set,
