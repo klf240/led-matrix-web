@@ -1,0 +1,135 @@
+diff --git a/app.py b/app.py
+index 8aee101..0659ea5 100644
+--- a/app.py
++++ b/app.py
+@@ -500,17 +500,16 @@ def index():
+     # Default display order = the order images are currently selected (file-list order).
+     selected_in_list = [f for f in files if f in playlist_state.get("selected", {})]
+     order_map = {f: i + 1 for i, f in enumerate(selected_in_list)}
+-    # Preview box aspect ratio = panel (cols*chain : rows) from saved settings
+-    try:
+-        _rows  = max(1, int(settings.get("led_rows", 64) or 64))
+-        _cols  = max(1, int(settings.get("led_cols", 64) or 64))
+-        _chain = max(1, int(settings.get("led_chain", 1) or 1))
+-    except (ValueError, TypeError):
+-        _rows, _cols, _chain = 64, 64, 1
+-    _pc = _cols * _chain
+-    preview_aspect = f"{_pc} / {_rows}"
+-    preview_label = (f"Panel: {_cols} cols \u00d7 {_rows} rows, \u00d7{_chain} chain "
+-                    f"\u2192 {_pc}:{_rows} ({_pc/_rows:.2f}:1)")
++    # Preview box aspect ratio = EFFECTIVE panel size (pixel-mapper aware)
++    _pw, _ph = _effective_panel_dims(
++        settings.get("led_rows"), settings.get("led_cols"),
++        settings.get("led_chain"), settings.get("led_parallel"),
++        settings.get("led_pixel_mapper"))
++    preview_aspect = f"{_pw} / {_ph}"
++    _m = settings.get("led_pixel_mapper") or "none"
++    preview_label = (f"Panel {settings.get('led_cols')}x{settings.get('led_rows')} "
++                     f"x{settings.get('led_chain')} chain, mapper '{_m}' "
++                     f"-> effective {_pw}x{_ph} ({_pw/_ph:.2f}:1)")
+     return render_template("index.html", files=files, playlists=playlists,
+                            streams=streams, settings=settings,
+                            preview_aspect=preview_aspect,
+@@ -1305,6 +1304,57 @@ def rename_file():
+ #  that shows the last solid color / a status image.)
+ # ------------------------------------------------------------------
+ 
++def _effective_panel_dims(rows, cols, chain, parallel, mapper):
++    """
++    Return the EFFECTIVE display size in panel pixels (width, height) after
++    applying the configured pixel mapper.
++
++    The physical matrix is ``cols*chain`` wide by ``rows*parallel`` tall.
++    Mappers change which axis the chain extends: e.g. V-mapper stacks the
++    chain vertically instead of horizontally, so it becomes ``cols*parallel``
++    wide by ``rows*chain`` tall. Rotate:90/270 swaps the final axes. A
++    Remap:W,H mapper states its canvas explicitly and is used as-is. Unknown
++    mappers fall back to the physical size (safe default).
++    """
++    import re
++
++    def _i(v, d):
++        try:
++            return max(1, int(v))
++        except (ValueError, TypeError):
++            return d
++
++    rows = _i(rows, 64)
++    cols = _i(cols, 64)
++    chain = _i(chain, 1)
++    parallel = _i(parallel, 1)
++
++    m = (mapper or "").strip()
++
++    # "Remap:W,H|..." states the final canvas explicitly -> authoritative.
++    rm = re.match(r"^\s*Remap\s*:\s*(\d+)\s*,\s*(\d+)", m, re.I)
++    if rm:
++        return int(rm.group(1)), int(rm.group(2))
++
++    tokens = [t.strip() for t in m.split(";") if t.strip()]
++    names = [t.split(":", 1)[0].strip().replace("_", "-").lower() for t in tokens]
++
++    # V-mapper stacks the chain vertically (chain -> height); default is horizontal.
++    vertical = any(n.replace("-", "").startswith("vmapper") for n in names)
++    if vertical:
++        W, H = cols * parallel, rows * chain
++    else:
++        W, H = cols * chain, rows * parallel
++
++    # Rotate:90 / 270 swaps the two axes.
++    for t in tokens:
++        mm = re.match(r"Rotate\s*:\s*(\d+)", t, re.I)
++        if mm and int(mm.group(1)) % 180 == 90:
++            W, H = H, W
++
++    return W, H
++
++
+ @app.route("/preview.jpg")
+ def preview_jpg():
+     """
+@@ -1315,25 +1365,16 @@ def preview_jpg():
+     import io
+     from PIL import Image, ImageDraw
+ 
+-    # Matrix dimensions from saved settings – preview matches this aspect ratio
++    # Effective panel size (pixel-mapper aware) – preview matches this aspect ratio
+     s = load_settings()
+-    try:
+-        rows = max(1, int(s.get("led_rows", 64) or 64))
+-    except (ValueError, TypeError):
+-        rows = 64
+-    try:
+-        cols = max(1, int(s.get("led_cols", 64) or 64))
+-    except (ValueError, TypeError):
+-        cols = 64
+-    try:
+-        chain = max(1, int(s.get("led_chain", 1) or 1))
+-    except (ValueError, TypeError):
+-        chain = 1
+-    total_cols = cols * chain
++    eff_w, eff_h = _effective_panel_dims(
++        s.get("led_rows"), s.get("led_cols"),
++        s.get("led_chain"), s.get("led_parallel"),
++        s.get("led_pixel_mapper"))
+ 
+     # Adaptive scale: keep the long side around 512px, exact aspect ratio
+-    scale = max(3, min(16, round(512 / max(total_cols, rows))))
+-    pw, ph = total_cols * scale, rows * scale
++    scale = max(3, min(16, round(512 / max(eff_w, eff_h))))
++    pw, ph = eff_w * scale, eff_h * scale
+ 
+     with preview_lock:
+         mode = display_state["mode"]
+@@ -1346,9 +1387,9 @@ def preview_jpg():
+             r, g, b = display_state["color"]
+             img = Image.new("RGB", (pw, ph), (r, g, b))
+         elif mode == "image":
+-            img = _render_image_preview(pw, ph, total_cols, rows, scale)
++            img = _render_image_preview(pw, ph, eff_w, eff_h, scale)
+         elif mode == "text":
+-            img = _render_text_preview(pw, ph, total_cols, rows)
++            img = _render_text_preview(pw, ph, eff_w, eff_h)
+         else:
+             img = Image.new("RGB", (pw, ph), (0, 0, 0))
+ 
