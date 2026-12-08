@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{ csrf_token() }}">
+<title>Scheduling – LED Matrix Controller</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --accent:#38bdf8; --text:#e2e8f0; }
+  * { box-sizing:border-box; }
+  body { font-family:system-ui,sans-serif; background:var(--bg); color:var(--text); margin:0; padding:1rem; }
+  h1,h2,h3 { margin-top:0; }
+  .wrap { max-width:1000px; margin:0 auto; }
+  .card { background:var(--card); border-radius:12px; padding:1.2rem; margin-bottom:1.2rem; }
+  label { display:block; margin-top:.6rem; font-size:.9rem; opacity:.9; }
+  input,select,textarea { width:100%; padding:.45rem; margin-top:.25rem; border-radius:6px; border:1px solid #334155; background:#0f172a; color:var(--text); }
+  button { padding:.55rem 1.1rem; border:none; border-radius:6px; cursor:pointer; font-weight:600; margin:.3rem .3rem 0 0; }
+  a.btn-secondary, a.btn-primary { display:inline-block; text-decoration:none; padding:.55rem 1.1rem; border-radius:6px; font-weight:600; }
+  .btn-primary { background:var(--accent); color:#0f172a; }
+  .btn-danger  { background:#ef4444; color:white; }
+  .btn-secondary { background:#475569; color:white; }
+  .rowbtn { width:26px; height:26px; padding:0; line-height:1; font-size:.85rem; background:#334155; color:#e2e8f0; border:none; border-radius:5px; cursor:pointer; flex-shrink:0; margin:0; }
+  .rowbtn:hover { background:#475569; }
+  .rowbtn.danger { background:#7f1d1d; }
+  .rowbtn.danger:hover { background:#991b1b; }
+  .flash { padding:.7rem 1rem; border-radius:6px; margin-bottom:1rem; }
+  .flash.success { background:#14532d; }
+  .flash.error   { background:#7f1d1d; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:.8rem; }
+  @media (max-width:800px){ .row{grid-template-columns:1fr;} }
+  .sched-head { display:flex; justify-content:space-between; align-items:center; gap:.5rem; flex-wrap:wrap; }
+  .entry-row { border:1px solid #334155; border-radius:8px; padding:.6rem; margin-top:.6rem; background:#0f172a55; }
+  .entry-head { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; }
+  .entry-head input[type=time]{ width:auto; }
+  .entry-head select{ width:auto; }
+  .type-fields { margin-top:.5rem; }
+  .inline-check { display:flex; align-items:center; gap:.4rem; margin-top:.6rem; }
+  .inline-check input { width:auto; margin:0; }
+  .muted { opacity:.7; font-size:.85rem; }
+  select[multiple]{ min-height:70px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap">
+    <h1>&#128197; Scheduling</h1>
+    <div style="display:flex;gap:.5rem;align-items:center">
+      <a href="/" class="btn-secondary">&larr; Back</a>
+      <form action="/schedules/toggle" method="post" style="margin:0">
+        <button type="submit" class="{{ 'btn-danger' if sched.enabled else 'btn-primary' }}">
+          {{ '&#9208; Disable scheduler' if sched.enabled else '&#9654; Enable scheduler' }}
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <div class="card">
+    {% if sched.enabled %}
+      Scheduler is <strong style="color:#4ade80">ENABLED</strong>.
+      {% if active_schedule %}
+        Active right now: <strong>{{ active_schedule }}</strong> <span class="muted">({{ now_hhmm }})</span>.
+      {% else %}
+        <span class="muted">No schedule is assigned to the current day, so nothing will fire until one is.</span>
+      {% endif %}
+    {% else %}
+      Scheduler is <strong style="color:#f87171">disabled</strong> &ndash; no scheduled actions will run.
+    {% endif %}
+  </div>
+
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
+  {% endwith %}
+
+  <h2>Schedules</h2>
+  {% for name, sdata in sched.schedules.items() %}
+  <div class="card schedule-card" data-schedule="{{ name }}">
+    <div class="sched-head">
+      <h3 style="margin:0">{{ name }}</h3>
+      <div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap">
+        <form action="/schedules/copy_schedule" method="post" style="margin:0;display:flex;gap:.3rem;align-items:center">
+          <input type="hidden" name="source" value="{{ name }}">
+          <input type="text" name="new_name" placeholder="copy name" style="width:130px;margin:0">
+          <button type="submit" class="btn-secondary">Copy</button>
+        </form>
+        <form action="/schedules/delete_schedule" method="post" style="margin:0"
+              onsubmit="return confirm('Delete schedule &quot;{{ name }}&quot;? This cannot be undone.')">
+          <input type="hidden" name="name" value="{{ name }}">
+          <button type="submit" class="btn-danger">Delete</button>
+        </form>
+      </div>
+    </div>
+
+    <form action="/schedules/save_schedule" method="post" class="schedule-form">
+      <input type="hidden" name="name" value="{{ name }}">
+      <div data-entries>
+        {% for e in (sdata.entries or []) %}
+        <div class="entry-row" data-entry>
+          <div class="entry-head">
+            <input type="time" name="entry_time_{{ loop.index0 }}" value="{{ e.time }}">
+            <select name="entry_type_{{ loop.index0 }}" onchange="toggleType(this)">
+              <option value="solid"  {% if e.type=='solid'  %}selected{% endif %}>Solid color</option>
+              <option value="stream" {% if e.type=='stream' %}selected{% endif %}>Stream</option>
+              <option value="images" {% if e.type=='images' %}selected{% endif %}>Images</option>
+            </select>
+            <button type="button" class="rowbtn" onclick="testEntry(this)" title="Test this entry now">&#9654;</button>
+            <button type="button" class="rowbtn danger" onclick="removeEntry(this)" title="Remove entry">&#10005;</button>
+          </div>
+          <div class="type-fields" data-for="solid" {% if e.type!='solid' %}style="display:none"{% endif %}>
+            <label>Color <input type="color" name="entry_color_{{ loop.index0 }}" value="{{ e.color if e.color else '#ff0000' }}"></label>
+          </div>
+          <div class="type-fields" data-for="stream" {% if e.type!='stream' %}style="display:none"{% endif %}>
+            <label>Streams (ctrl/cmd-click for multiple)
+              <select name="entry_streams_{{ loop.index0 }}" multiple>
+                {% for s in streams %}<option value="{{ s }}" {% if s in (e.streams or []) %}selected{% endif %}>{{ s }}</option>{% endfor %}
+              </select>
+            </label>
+            <label>Loops (0 = forever) <input type="number" name="entry_loops_{{ loop.index0 }}" value="{{ e.loops if e.loops else '' }}" min="0" style="width:100px"></label>
+          </div>
+          <div class="type-fields" data-for="images" {% if e.type!='images' %}style="display:none"{% endif %}>
+            <label>Images (ctrl/cmd-click for multiple)
+              <select name="entry_images_{{ loop.index0 }}" multiple>
+                {% for f in files %}<option value="{{ f }}" {% if f in (e.images or []) %}selected{% endif %}>{{ f }}</option>{% endfor %}
+              </select>
+            </label>
+            <div class="row">
+              <label>Mode <select name="entry_mode_{{ loop.index0 }}">
+                <option value="delay" {% if e.mode!='loops' %}selected{% endif %}>Delay (seconds each)</option>
+                <option value="loops" {% if e.mode=='loops' %}selected{% endif %}>Loops (count)</option>
+              </select></label>
+              <label>Value <input type="number" name="entry_val_{{ loop.index0 }}" value="{{ e.val if e.val else '4' }}" min="0" step="0.5"></label>
+            </div>
+          </div>
+          <label class="inline-check"><input type="checkbox" name="entry_center_{{ loop.index0 }}" {% if e.center %}checked{% endif %}> Center</label>
+        </div>
+        {% endfor %}
+      </div>
+      <div style="margin-top:.6rem">
+        <button type="button" class="btn-secondary" onclick="addEntry(this)">+ Add entry</button>
+        <button type="submit" class="btn-primary">&#128190; Save schedule</button>
+      </div>
+    </form>
+  </div>
+  {% else %}
+  <p class="muted">No schedules yet &ndash; create one below.</p>
+  {% endfor %}
+
+  <div class="card">
+    <form action="/schedules/create_schedule" method="post" style="display:flex;gap:.5rem;align-items:flex-end;flex-wrap:wrap">
+      <div style="flex:1;min-width:200px">
+        <label>New schedule name</label>
+        <input type="text" name="name" placeholder="e.g. Weekday" required>
+      </div>
+      <button type="submit" class="btn-primary">Create schedule</button>
+    </form>
+  </div>
+
+  <h2>Day-of-week assignment</h2>
+  <div class="card">
+    <p class="muted">Choose which schedule runs on each day. Leave a day as &ldquo;&mdash; none &mdash;&rdquo; to skip it.</p>
+    <form action="/schedules/weekly" method="post">
+      <div class="row">
+        {% for k in weekday_keys %}
+        <label>{{ k|title }}
+          <select name="weekly_{{ k }}">
+            <option value="">&mdash; none &mdash;</option>
+            {% for sn in sched.schedules %}
+            <option value="{{ sn }}" {% if sched.weekly.get(k) == sn %}selected{% endif %}>{{ sn }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        {% endfor %}
+      </div>
+      <button type="submit" class="btn-primary">&#128190; Save weekly assignment</button>
+    </form>
+  </div>
+
+  <h2>Seasonal / holiday overrides</h2>
+  <div class="card">
+    <p class="muted">When today&rsquo;s date falls within the range (inclusive), the chosen schedule is used
+       instead of the day-of-week one. Useful for holidays.</p>
+    {% for ov in sched.overrides %}
+    <div class="entry-row">
+      <form action="/schedules/save_override" method="post">
+        <input type="hidden" name="name" value="{{ ov.name }}">
+        <div class="row">
+          <label>Name <input type="text" value="{{ ov.name }}" disabled></label>
+          <label>Schedule
+            <select name="schedule">
+              <option value="">&mdash; none &mdash;</option>
+              {% for sn in sched.schedules %}
+              <option value="{{ sn }}" {% if ov.schedule == sn %}selected{% endif %}>{{ sn }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label>Start <input type="date" name="start" value="{{ ov.start }}" required></label>
+          <label>End <input type="date" name="end" value="{{ ov.end }}" required></label>
+        </div>
+        <button type="submit" class="btn-primary">&#128190; Save override</button>
+      </form>
+      <form action="/schedules/delete_override" method="post" style="display:inline;margin:0"
+            onsubmit="return confirm('Delete override &quot;{{ ov.name }}&quot;?')">
+        <input type="hidden" name="name" value="{{ ov.name }}">
+        <button type="submit" class="btn-danger">Delete</button>
+      </form>
+    </div>
+    {% else %}
+    <p class="muted">No overrides defined.</p>
+    {% endfor %}
+
+    <details style="margin-top:.8rem">
+      <summary style="cursor:pointer">+ Add a new override</summary>
+      <form action="/schedules/save_override" method="post" style="margin-top:.6rem">
+        <div class="row">
+          <label>Name <input type="text" name="name" placeholder="e.g. Christmas" required></label>
+          <label>Schedule
+            <select name="schedule">
+              <option value="">&mdash; none &mdash;</option>
+              {% for sn in sched.schedules %}<option value="{{ sn }}">{{ sn }}</option>{% endfor %}
+            </select>
+          </label>
+          <label>Start <input type="date" name="start" required></label>
+          <label>End <input type="date" name="end" required></label>
+        </div>
+        <button type="submit" class="btn-primary">Save override</button>
+      </form>
+    </details>
+  </div>
+
+</div>
+
+<template id="entryTemplate">
+  <div class="entry-row" data-entry data-type="solid">
+    <div class="entry-head">
+      <input type="time" name="entry_time_@IDX@">
+      <select name="entry_type_@IDX@" onchange="toggleType(this)">
+        <option value="solid" selected>Solid color</option>
+        <option value="stream">Stream</option>
+        <option value="images">Images</option>
+      </select>
+      <button type="button" class="rowbtn" onclick="testEntry(this)" title="Test this entry now">&#9654;</button>
+      <button type="button" class="rowbtn danger" onclick="removeEntry(this)" title="Remove entry">&#10005;</button>
+    </div>
+    <div class="type-fields" data-for="solid">
+      <label>Color <input type="color" name="entry_color_@IDX@" value="#ff0000"></label>
+    </div>
+    <div class="type-fields" data-for="stream" style="display:none">
+      <label>Streams (ctrl/cmd-click for multiple)
+        <select name="entry_streams_@IDX@" multiple>
+          {% for s in streams %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
+        </select>
+      </label>
+      <label>Loops (0 = forever) <input type="number" name="entry_loops_@IDX@" min="0" style="width:100px"></label>
+    </div>
+    <div class="type-fields" data-for="images" style="display:none">
+      <label>Images (ctrl/cmd-click for multiple)
+        <select name="entry_images_@IDX@" multiple>
+          {% for f in files %}<option value="{{ f }}">{{ f }}</option>{% endfor %}
+        </select>
+      </label>
+      <div class="row">
+        <label>Mode <select name="entry_mode_@IDX@">
+          <option value="delay" selected>Delay (seconds each)</option>
+          <option value="loops">Loops (count)</option>
+        </select></label>
+        <label>Value <input type="number" name="entry_val_@IDX@" value="4" min="0" step="0.5"></label>
+      </div>
+    </div>
+    <label class="inline-check"><input type="checkbox" name="entry_center_@IDX@"> Center</label>
+  </div>
+</template>
+
+<script>
+  // ===== CSRF: attach the session token to every form on this page =====
+  const CSRF_TOKEN = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
+  function withCsrf(form) {
+    if (!form.querySelector('input[name="_csrf"]')) {
+      const i = document.createElement('input');
+      i.type='hidden'; i.name='_csrf'; i.value=CSRF_TOKEN; form.appendChild(i);
+    }
+    return form;
+  }
+  document.querySelectorAll('form').forEach(withCsrf);
+
+  // ===== entry editing =====
+  function toggleType(sel) {
+    const row = sel.closest('.entry-row');
+    const t = sel.value;
+    row.querySelectorAll('.type-fields').forEach(tf => {
+      tf.style.display = (tf.getAttribute('data-for') === t) ? '' : 'none';
+    });
+    row.setAttribute('data-type', t);
+  }
+  function removeEntry(btn) {
+    const row = btn.closest('.entry-row');
+    if (row) row.remove();
+  }
+  function addEntry(btn) {
+    const form = btn.closest('form');
+    const container = form.querySelector('[data-entries]');
+    let maxIdx = -1;
+    container.querySelectorAll('input[name^="entry_time_"]').forEach(inp => {
+      const i = parseInt(inp.name.slice('entry_time_'.length), 10);
+      if (!isNaN(i) && i > maxIdx) maxIdx = i;
+    });
+    const next = maxIdx + 1;
+    const tpl = document.getElementById('entryTemplate');
+    const frag = tpl.content.cloneNode(true);
+    frag.querySelectorAll('[name]').forEach(el => { el.name = el.name.replace(/@IDX@/g, String(next)); });
+    container.appendChild(frag);
+  }
+  function testEntry(btn) {
+    const row = btn.closest('.entry-row');
+    const card = btn.closest('.schedule-card');
+    if (!row || !card) return;
+    const name = card.getAttribute('data-schedule') || '';
+    const timeInput = row.querySelector('input[name^="entry_time_"]');
+    const idx = timeInput ? timeInput.name.slice('entry_time_'.length) : '';
+    const f = document.createElement('form');
+    f.method = 'POST'; f.action = '/schedules/test';
+    f.innerHTML = '<input type="hidden" name="_csrf" value="' + CSRF_TOKEN + '">'
+                + '<input type="hidden" name="name" value="' + name.replace(/"/g, '&quot;') + '">'
+                + '<input type="hidden" name="idx" value="' + idx + '">';
+    document.body.appendChild(f);
+    f.submit();
+  }
+</script>
+</body>
+</html>

@@ -43,6 +43,7 @@
       <h1>LED Matrix Controller</h1>
       <div style="display:flex;gap:.5rem;align-items:center">
         {% if auth_required %}<form action="/logout" method="post"><button type="submit" style="font-size:.85rem;padding:.4rem .7rem;background:#334155;color:#fff;border:none;border-radius:6px;cursor:pointer">&#8999; Logout</button></form>{% endif %}
+        <a href="/schedules" class="btn-secondary" style="font-size:.85rem;padding:.4rem .7rem;text-decoration:none;display:inline-block">&#128197; Scheduling</a>
         <button class="btn-secondary" onclick="document.getElementById('settingsModal').style.display='flex'"
                 style="font-size:.85rem;padding:.4rem .7rem">⚙ Server Settings</button>
         <form action="/stop" method="post"><button type="submit" style="font-size:.85rem;padding:.4rem .7rem;background:#dc2626;color:#fff;border:none;border-radius:6px;cursor:pointer">&#9632; Stop</button></form>

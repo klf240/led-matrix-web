@@ -1,0 +1,856 @@
+diff --git a/app.py b/app.py
+index 0659ea5..5ac7510 100644
+--- a/app.py
++++ b/app.py
+@@ -4,6 +4,7 @@ LED Matrix Web Controller
+ Supports: image viewer, multi-image playlist, scrolling text, solid color, live preview
+ """
+ 
++import datetime
+ import glob
+ import hmac
+ import json
+@@ -1569,6 +1570,488 @@ def _play_splash():
+                 display_state.update({"mode": "idle", "start_time": None, "frames": []})
+ 
+ 
++# ============================================================================
++# Scheduling
++# ----------------------------------------------------------------------------
++# Time-of-day schedules with:
++#   * per-day-of-week assignment
++#   * seasonal / holiday overrides (a date range -> alternate schedule)
++#   * copy / delete
++#   * actions: solid color, stream, or images
++# State lives in schedules.json. A daemon thread checks the clock and triggers
++# due entries. Actions reuse the same led-image-viewer pipeline as the manual
++# Play buttons, so the live preview keeps working.
++# ============================================================================
++
++SCHEDULES_FILE = BASE_DIR / "schedules.json"
++SCHEDULER_INTERVAL = 20                 # seconds between scheduler ticks
++_scheduler_fired = set()                # "YYYY-MM-DD|schedule|idx" already run today
++_sched_lock = threading.RLock()         # guards schedules.json reads/writes
++
++WEEKDAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
++ACTION_TYPES = ("solid", "stream", "images")
++
++
++def _default_schedules():
++    return {"enabled": False, "schedules": {},
++            "weekly": {k: "" for k in WEEKDAY_KEYS}, "overrides": []}
++
++
++def load_schedules() -> dict:
++    data = _default_schedules()
++    if SCHEDULES_FILE.exists():
++        try:
++            with _sched_lock:
++                raw = json.loads(SCHEDULES_FILE.read_text())
++            if isinstance(raw, dict):
++                for k in data:
++                    if k in raw:
++                        data[k] = raw[k]
++        except Exception as e:
++            log.warning("Could not read schedules.json: %s", e)
++    data["enabled"] = bool(data.get("enabled", False))
++    if not isinstance(data.get("schedules"), dict):
++        data["schedules"] = {}
++    if not isinstance(data.get("weekly"), dict):
++        data["weekly"] = {k: "" for k in WEEKDAY_KEYS}
++    for k in WEEKDAY_KEYS:
++        data["weekly"].setdefault(k, "")
++    if not isinstance(data.get("overrides"), list):
++        data["overrides"] = []
++    return data
++
++
++def save_schedules(data: dict):
++    with _sched_lock:
++        SCHEDULES_FILE.write_text(json.dumps(data, indent=2))
++
++
++def _clean_name(s) -> str:
++    s = " ".join(str(s or "").split())
++    return s[:64]
++
++
++def _norm_time(t):
++    """Normalize a time string to 24h 'HH:MM'; return None if invalid."""
++    t = str(t or "").strip()
++    for fmt in ("%H:%M", "%H:%M:%S"):
++        try:
++            return datetime.datetime.strptime(t, fmt).strftime("%H:%M")
++        except ValueError:
++            continue
++    return None
++
++
++def _valid_hex(h) -> bool:
++    h = str(h or "").lstrip("#")
++    if len(h) != 6:
++        return False
++    try:
++        int(h, 16)
++        return True
++    except ValueError:
++        return False
++
++
++def _parse_date(s):
++    try:
++        return datetime.date.fromisoformat(str(s).strip())
++    except Exception:
++        return None
++
++
++def _weekday_key(d) -> str:
++    return WEEKDAY_KEYS[d.weekday()]
++
++
++def _active_schedule_name(data: dict, now):
++    """Which schedule applies right now: seasonal override wins, else weekly."""
++    for ov in data.get("overrides", []):
++        start, end = _parse_date(ov.get("start")), _parse_date(ov.get("end"))
++        name = ov.get("schedule")
++        if start and end and name and start <= now.date() <= end:
++            if name in data.get("schedules", {}):
++                return name
++    wk = data.get("weekly", {}).get(_weekday_key(now), "")
++    if wk and wk in data.get("schedules", {}):
++        return wk
++    return None
++
++
++def _start_viewer(cmd, mode, extra_state):
++    """Kill the current process and start a new led-image-viewer run.
++    Returns (ok, message). Mirrors the manual Play routes."""
++    global current_process
++    if not LED_IMAGE_VIEWER.exists():
++        return False, "led-image-viewer not found"
++    log.info("Scheduler running: %s", " ".join(cmd))
++    kill_current()
++    try:
++        current_process = subprocess.Popen(cmd, stdout=subprocess.PIPE,
++                                           stderr=subprocess.PIPE)
++        time.sleep(0.5)
++        if current_process.poll() is not None:
++            err = (current_process.stderr.read().decode(errors="replace").strip()
++                   if current_process.stderr else "")
++            current_process = None
++            return False, f"process exited immediately: {err[:200]}"
++        state = {"mode": mode, "start_time": time.time()}
++        state.update(extra_state)
++        display_state.update(state)
++        return True, "started"
++    except Exception as e:
++        log.exception("Scheduler failed to start viewer")
++        return False, str(e)
++
++
++def _run_scheduled_action(entry: dict):
++    """Execute one schedule entry. Returns (ok, message)."""
++    etype = str(entry.get("type", "")).strip()
++    prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
++
++    if etype == "solid":
++        color = str(entry.get("color", "#00ff00")).lstrip("#")
++        if not _valid_hex(color):
++            return False, f"invalid color #{color}"
++        r, g, b = int(color[0:2], 16), int(color[2:4], 16), int(color[4:6], 16)
++        from PIL import Image
++        tmp = UPLOAD_FOLDER / "_solid.png"
++        Image.new("RGB", (1, 1), (r, g, b)).save(tmp)
++        cmd = prefix + [str(LED_IMAGE_VIEWER)] + build_matrix_flags(None) + ["-f", str(tmp)]
++        return _start_viewer(cmd, "solid", {"color": (r, g, b), "images": [], "frames": []})
++
++    if etype == "stream":
++        streams = entry.get("streams") or []
++        if isinstance(streams, str):
++            streams = [streams]
++        streams = [Path(s).name for s in streams if s]
++        if not streams:
++            return False, "no stream selected"
++        for s in streams:
++            if not (PLAYLIST_FOLDER / s).exists():
++                return False, f"stream not found: {s}"
++        cmd = prefix + [str(LED_IMAGE_VIEWER)] + build_matrix_flags(None)
++        if entry.get("center"):
++            cmd.append("-C")
++        cmd.append("-f")
++        frames = []
++        for s in streams:
++            loops = str(entry.get("loops", "")).strip()
++            if loops and loops != "0":
++                cmd.append(f"-l{loops}")
++            p = str(PLAYLIST_FOLDER / s)
++            cmd.append(p)
++            frames.extend(_stream_frames(PLAYLIST_FOLDER / s))
++        return _start_viewer(cmd, "image", {
++            "images": [str(PLAYLIST_FOLDER / s) for s in streams],
++            "frames": frames, "wait": 1.0, "center": bool(entry.get("center"))})
++
++    if etype == "images":
++        images = entry.get("images") or []
++        if isinstance(images, str):
++            images = [images]
++        images = [Path(i).name for i in images if i]
++        if not images:
++            return False, "no images selected"
++        for i in images:
++            if not (UPLOAD_FOLDER / i).exists():
++                return False, f"image not found: {i}"
++        mode = "loops" if entry.get("mode") == "loops" else "delay"
++        val = str(entry.get("val", "4")).strip() or "4"
++        cmd = prefix + [str(LED_IMAGE_VIEWER)] + build_matrix_flags(None)
++        if entry.get("center"):
++            cmd.append("-C")
++        cmd.append("-f")
++        frames = []
++        for img in images:
++            p = str(UPLOAD_FOLDER / img)
++            if mode == "loops":
++                cmd.append(f"-l{val}")
++            else:
++                cmd.append(f"-t{val}" if _is_animated(p) else f"-w{val}")
++            cmd.append(p)
++            frames.append([p, _image_display_duration(p, mode, val)])
++        try:
++            wait = float(val)
++        except (ValueError, TypeError):
++            wait = 4.0
++        return _start_viewer(cmd, "image", {
++            "images": [str(UPLOAD_FOLDER / i) for i in images],
++            "frames": frames, "wait": wait, "center": bool(entry.get("center"))})
++
++    return False, f"unknown action type: {etype}"
++
++
++def _scheduler_tick():
++    data = load_schedules()
++    if not data.get("enabled"):
++        return
++    now = datetime.datetime.now()
++    name = _active_schedule_name(data, now)
++    if not name:
++        return
++    entries = (data["schedules"].get(name) or {}).get("entries", [])
++    hhmm = now.strftime("%H:%M")
++    daykey = now.date().isoformat()
++    due = []
++    for idx, entry in enumerate(entries):
++        if str(entry.get("time", "")).strip() != hhmm:
++            continue
++        key = f"{daykey}|{name}|{idx}"
++        if key in _scheduler_fired:
++            continue
++        _scheduler_fired.add(key)
++        due.append((idx, entry))
++    # bound memory: drop keys from previous days
++    for k in list(_scheduler_fired):
++        if not k.startswith(daykey + "|"):
++            _scheduler_fired.discard(k)
++    for idx, entry in due:
++        try:
++            ok, msg = _run_scheduled_action(entry)
++            log.info("Scheduler fired '%s' entry #%d (%s): %s",
++                     name, idx, entry.get("type"), msg)
++        except Exception:
++            log.exception("Scheduler action error")
++
++
++def _scheduler_loop():
++    log.info("Scheduler thread started (interval %ss)", SCHEDULER_INTERVAL)
++    while True:
++        try:
++            _scheduler_tick()
++        except Exception:
++            log.exception("Scheduler tick error")
++        time.sleep(SCHEDULER_INTERVAL)
++
++
++# ---------------------------------------------------------------------------
++# Schedule management routes (all POSTs are CSRF-guarded by _security_guard)
++# ---------------------------------------------------------------------------
++
++@app.route("/schedules")
++def schedules_page():
++    data = load_schedules()
++    files = sorted(f.name for f in UPLOAD_FOLDER.iterdir()
++                   if f.is_file() and not f.name.startswith("_"))
++    streams = sorted(p.name for p in PLAYLIST_FOLDER.glob("*.stream"))
++    now = datetime.datetime.now()
++    return render_template("schedules.html",
++                           sched=data, files=files, streams=streams,
++                           weekday_keys=WEEKDAY_KEYS,
++                           active_schedule=_active_schedule_name(data, now),
++                           now_hhmm=now.strftime("%H:%M"),
++                           auth_required=bool(WEB_PASSWORD),
++                           logged_in=bool(session.get("authed")))
++
++
++@app.route("/schedules/toggle", methods=["POST"])
++def schedules_toggle():
++    data = load_schedules()
++    data["enabled"] = not data.get("enabled", False)
++    save_schedules(data)
++    flash(f"Scheduler {'enabled' if data['enabled'] else 'disabled'}", "success")
++    return redirect(url_for("schedules_page"))
++
++
++@app.route("/schedules/create_schedule", methods=["POST"])
++def schedules_create_schedule():
++    data = load_schedules()
++    name = _clean_name(request.form.get("name", ""))
++    if not name:
++        flash("Schedule name is required", "error")
++    elif name in data["schedules"]:
++        flash(f"Schedule '{name}' already exists", "error")
++    else:
++        data["schedules"][name] = {"entries": []}
++        save_schedules(data)
++        flash(f"Created schedule '{name}'", "success")
++    return redirect(url_for("schedules_page"))
++
++
++@app.route("/schedules/save_schedule", methods=["POST"])
++def schedules_save_schedule():
++    data = load_schedules()
++    name = _clean_name(request.form.get("name", ""))
++    if not name:
++        flash("Schedule name is required", "error")
++        return redirect(url_for("schedules_page"))
++
++    idxs = set()
++    for key in request.form.keys():
++        if key.startswith("entry_time_"):
++            try:
++                idxs.add(int(key[len("entry_time_"):]))
++            except ValueError:
++                pass
++
++    entries, errors = [], []
++    for i in sorted(idxs):
++        t = _norm_time(request.form.get(f"entry_time_{i}", ""))
++        raw_t = str(request.form.get(f"entry_time_{i}", "")).strip()
++        if not raw_t:
++            continue
++        if not t:
++            errors.append(f"entry '{raw_t}': invalid time")
++            continue
++        etype = str(request.form.get(f"entry_type_{i}", "")).strip()
++        if etype not in ACTION_TYPES:
++            errors.append(f"entry {t}: unknown type '{etype}'")
++            continue
++        entry = {"time": t, "type": etype}
++        if etype == "solid":
++            color = str(request.form.get(f"entry_color_{i}", "")).strip()
++            if not _valid_hex(color):
++                errors.append(f"entry {t}: invalid color")
++                continue
++            entry["color"] = "#" + color.lstrip("#").lower()
++        elif etype == "stream":
++            sels = [Path(s).name for s in request.form.getlist(f"entry_streams_{i}") if s]
++            if not sels:
++                errors.append(f"entry {t}: select at least one stream")
++                continue
++            for s in sels:
++                if not (PLAYLIST_FOLDER / s).exists():
++                    errors.append(f"entry {t}: stream not found: {s}")
++            entry["streams"] = sels
++            entry["center"] = request.form.get(f"entry_center_{i}") == "on"
++            loops = str(request.form.get(f"entry_loops_{i}", "")).strip()
++            if loops and loops != "0":
++                entry["loops"] = loops
++        elif etype == "images":
++            sels = [Path(s).name for s in request.form.getlist(f"entry_images_{i}") if s]
++            if not sels:
++                errors.append(f"entry {t}: select at least one image")
++                continue
++            for s in sels:
++                if not (UPLOAD_FOLDER / s).exists():
++                    errors.append(f"entry {t}: image not found: {s}")
++            entry["images"] = sels
++            entry["mode"] = "loops" if request.form.get(f"entry_mode_{i}") == "loops" else "delay"
++            entry["val"] = str(request.form.get(f"entry_val_{i}", "4")).strip() or "4"
++            entry["center"] = request.form.get(f"entry_center_{i}") == "on"
++        entries.append(entry)
++
++    if errors:
++        for e in errors:
++            flash(e, "error")
++        flash("Schedule not saved (fix the errors above)", "error")
++        return redirect(url_for("schedules_page"))
++
++    data["schedules"][name] = {"entries": entries}
++    save_schedules(data)
++    flash(f"Saved schedule '{name}' ({len(entries)} "
++          f"{'entry' if len(entries) == 1 else 'entries'})", "success")
++    return redirect(url_for("schedules_page"))
++
++
++@app.route("/schedules/delete_schedule", methods=["POST"])
++def schedules_delete_schedule():
++    data = load_schedules()
++    name = _clean_name(request.form.get("name", ""))
++    if name in data["schedules"]:
++        del data["schedules"][name]
++        for k in WEEKDAY_KEYS:
++            if data["weekly"].get(k) == name:
++                data["weekly"][k] = ""
++        for ov in data["overrides"]:
++            if ov.get("schedule") == name:
++                ov["schedule"] = ""
++        save_schedules(data)
++        flash(f"Deleted schedule '{name}'", "success")
++    else:
++        flash("Schedule not found", "error")
++    return redirect(url_for("schedules_page"))
++
++
++@app.route("/schedules/copy_schedule", methods=["POST"])
++def schedules_copy_schedule():
++    import copy as _copy
++    data = load_schedules()
++    src = _clean_name(request.form.get("source", ""))
++    dst = _clean_name(request.form.get("new_name", ""))
++    if src not in data["schedules"]:
++        flash("Source schedule not found", "error")
++    elif not dst:
++        flash("New name is required", "error")
++    elif dst in data["schedules"]:
++        flash(f"Schedule '{dst}' already exists", "error")
++    else:
++        data["schedules"][dst] = _copy.deepcopy(data["schedules"][src])
++        save_schedules(data)
++        flash(f"Copied '{src}' to '{dst}'", "success")
++    return redirect(url_for("schedules_page"))
++
++
++@app.route("/schedules/weekly", methods=["POST"])
++def schedules_weekly():
++    data = load_schedules()
++    for k in WEEKDAY_KEYS:
++        v = _clean_name(request.form.get(f"weekly_{k}", ""))
++        data["weekly"][k] = v if (v == "" or v in data["schedules"]) else ""
++    save_schedules(data)
++    flash("Weekly schedule assignment saved", "success")
++    return redirect(url_for("schedules_page"))
++
++
++@app.route("/schedules/save_override", methods=["POST"])
++def schedules_save_override():
++    data = load_schedules()
++    name = _clean_name(request.form.get("name", ""))
++    start = str(request.form.get("start", "")).strip()
++    end = str(request.form.get("end", "")).strip()
++    sched = _clean_name(request.form.get("schedule", ""))
++    sd, ed = _parse_date(start), _parse_date(end)
++    if not name or not sd or not ed:
++        flash("Override needs a name and valid start/end dates", "error")
++    elif sd > ed:
++        flash("Override start date is after its end date", "error")
++    elif sched and sched not in data["schedules"]:
++        flash("Selected schedule does not exist", "error")
++    else:
++        ov = {"name": name, "start": start, "end": end, "schedule": sched}
++        for i, existing in enumerate(data["overrides"]):
++            if existing.get("name") == name:
++                data["overrides"][i] = ov
++                break
++        else:
++            data["overrides"].append(ov)
++        save_schedules(data)
++        flash("Seasonal override saved", "success")
++    return redirect(url_for("schedules_page"))
++
++
++@app.route("/schedules/delete_override", methods=["POST"])
++def schedules_delete_override():
++    data = load_schedules()
++    name = _clean_name(request.form.get("name", ""))
++    before = len(data["overrides"])
++    data["overrides"] = [o for o in data["overrides"] if o.get("name") != name]
++    save_schedules(data)
++    removed = len(data["overrides"]) < before
++    flash("Override deleted" if removed else "Override not found",
++          "success" if removed else "error")
++    return redirect(url_for("schedules_page"))
++
++
++@app.route("/schedules/test", methods=["POST"])
++def schedules_test():
++    data = load_schedules()
++    name = _clean_name(request.form.get("name", ""))
++    try:
++        idx = int(request.form.get("idx", "-1"))
++    except ValueError:
++        idx = -1
++    entries = (data["schedules"].get(name) or {}).get("entries", [])
++    if idx < 0 or idx >= len(entries):
++        flash("Entry not found", "error")
++        return redirect(url_for("schedules_page"))
++    ok, msg = _run_scheduled_action(entries[idx])
++    flash(("Test started: " if ok else "Test failed: ") + msg,
++          "success" if ok else "error")
++    return redirect(url_for("index"))
++
++
+ if __name__ == "__main__":
+     # Play splash screen in background (don't block web server startup)
+     def _startup_splash():
+@@ -1576,4 +2059,7 @@ if __name__ == "__main__":
+         _play_splash()
+     threading.Thread(target=_startup_splash, daemon=True).start()
+ 
++    # Start the scheduling daemon (checks the clock and fires due entries)
++    threading.Thread(target=_scheduler_loop, daemon=True).start()
++
+     app.run(host=BIND_HOST, port=BIND_PORT, debug=False)
+diff --git a/templates/index.html b/templates/index.html
+index 7e8199d..356305c 100644
+--- a/templates/index.html
++++ b/templates/index.html
+@@ -43,6 +43,7 @@
+       <h1>LED Matrix Controller</h1>
+       <div style="display:flex;gap:.5rem;align-items:center">
+         {% if auth_required %}<form action="/logout" method="post"><button type="submit" style="font-size:.85rem;padding:.4rem .7rem;background:#334155;color:#fff;border:none;border-radius:6px;cursor:pointer">&#8999; Logout</button></form>{% endif %}
++        <a href="/schedules" class="btn-secondary" style="font-size:.85rem;padding:.4rem .7rem;text-decoration:none;display:inline-block">&#128197; Scheduling</a>
+         <button class="btn-secondary" onclick="document.getElementById('settingsModal').style.display='flex'"
+                 style="font-size:.85rem;padding:.4rem .7rem">⚙ Server Settings</button>
+         <form action="/stop" method="post"><button type="submit" style="font-size:.85rem;padding:.4rem .7rem;background:#dc2626;color:#fff;border:none;border-radius:6px;cursor:pointer">&#9632; Stop</button></form>
+diff --git a/templates/schedules.html b/templates/schedules.html
+new file mode 100644
+index 0000000..2d3e7fb
+--- /dev/null
++++ b/templates/schedules.html
+@@ -0,0 +1,329 @@
++<!DOCTYPE html>
++<html lang="en">
++<head>
++<meta charset="UTF-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<meta name="csrf-token" content="{{ csrf_token() }}">
++<title>Scheduling – LED Matrix Controller</title>
++<style>
++  :root { --bg:#0f172a; --card:#1e293b; --accent:#38bdf8; --text:#e2e8f0; }
++  * { box-sizing:border-box; }
++  body { font-family:system-ui,sans-serif; background:var(--bg); color:var(--text); margin:0; padding:1rem; }
++  h1,h2,h3 { margin-top:0; }
++  .wrap { max-width:1000px; margin:0 auto; }
++  .card { background:var(--card); border-radius:12px; padding:1.2rem; margin-bottom:1.2rem; }
++  label { display:block; margin-top:.6rem; font-size:.9rem; opacity:.9; }
++  input,select,textarea { width:100%; padding:.45rem; margin-top:.25rem; border-radius:6px; border:1px solid #334155; background:#0f172a; color:var(--text); }
++  button { padding:.55rem 1.1rem; border:none; border-radius:6px; cursor:pointer; font-weight:600; margin:.3rem .3rem 0 0; }
++  a.btn-secondary, a.btn-primary { display:inline-block; text-decoration:none; padding:.55rem 1.1rem; border-radius:6px; font-weight:600; }
++  .btn-primary { background:var(--accent); color:#0f172a; }
++  .btn-danger  { background:#ef4444; color:white; }
++  .btn-secondary { background:#475569; color:white; }
++  .rowbtn { width:26px; height:26px; padding:0; line-height:1; font-size:.85rem; background:#334155; color:#e2e8f0; border:none; border-radius:5px; cursor:pointer; flex-shrink:0; margin:0; }
++  .rowbtn:hover { background:#475569; }
++  .rowbtn.danger { background:#7f1d1d; }
++  .rowbtn.danger:hover { background:#991b1b; }
++  .flash { padding:.7rem 1rem; border-radius:6px; margin-bottom:1rem; }
++  .flash.success { background:#14532d; }
++  .flash.error   { background:#7f1d1d; }
++  .row { display:grid; grid-template-columns:1fr 1fr; gap:.8rem; }
++  @media (max-width:800px){ .row{grid-template-columns:1fr;} }
++  .sched-head { display:flex; justify-content:space-between; align-items:center; gap:.5rem; flex-wrap:wrap; }
++  .entry-row { border:1px solid #334155; border-radius:8px; padding:.6rem; margin-top:.6rem; background:#0f172a55; }
++  .entry-head { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; }
++  .entry-head input[type=time]{ width:auto; }
++  .entry-head select{ width:auto; }
++  .type-fields { margin-top:.5rem; }
++  .inline-check { display:flex; align-items:center; gap:.4rem; margin-top:.6rem; }
++  .inline-check input { width:auto; margin:0; }
++  .muted { opacity:.7; font-size:.85rem; }
++  select[multiple]{ min-height:70px; }
++</style>
++</head>
++<body>
++<div class="wrap">
++
++  <div style="display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap">
++    <h1>&#128197; Scheduling</h1>
++    <div style="display:flex;gap:.5rem;align-items:center">
++      <a href="/" class="btn-secondary">&larr; Back</a>
++      <form action="/schedules/toggle" method="post" style="margin:0">
++        <button type="submit" class="{{ 'btn-danger' if sched.enabled else 'btn-primary' }}">
++          {{ '&#9208; Disable scheduler' if sched.enabled else '&#9654; Enable scheduler' }}
++        </button>
++      </form>
++    </div>
++  </div>
++
++  <div class="card">
++    {% if sched.enabled %}
++      Scheduler is <strong style="color:#4ade80">ENABLED</strong>.
++      {% if active_schedule %}
++        Active right now: <strong>{{ active_schedule }}</strong> <span class="muted">({{ now_hhmm }})</span>.
++      {% else %}
++        <span class="muted">No schedule is assigned to the current day, so nothing will fire until one is.</span>
++      {% endif %}
++    {% else %}
++      Scheduler is <strong style="color:#f87171">disabled</strong> &ndash; no scheduled actions will run.
++    {% endif %}
++  </div>
++
++  {% with messages = get_flashed_messages(with_categories=true) %}
++    {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
++  {% endwith %}
++
++  <h2>Schedules</h2>
++  {% for name, sdata in sched.schedules.items() %}
++  <div class="card schedule-card" data-schedule="{{ name }}">
++    <div class="sched-head">
++      <h3 style="margin:0">{{ name }}</h3>
++      <div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap">
++        <form action="/schedules/copy_schedule" method="post" style="margin:0;display:flex;gap:.3rem;align-items:center">
++          <input type="hidden" name="source" value="{{ name }}">
++          <input type="text" name="new_name" placeholder="copy name" style="width:130px;margin:0">
++          <button type="submit" class="btn-secondary">Copy</button>
++        </form>
++        <form action="/schedules/delete_schedule" method="post" style="margin:0"
++              onsubmit="return confirm('Delete schedule &quot;{{ name }}&quot;? This cannot be undone.')">
++          <input type="hidden" name="name" value="{{ name }}">
++          <button type="submit" class="btn-danger">Delete</button>
++        </form>
++      </div>
++    </div>
++
++    <form action="/schedules/save_schedule" method="post" class="schedule-form">
++      <input type="hidden" name="name" value="{{ name }}">
++      <div data-entries>
++        {% for e in (sdata.entries or []) %}
++        <div class="entry-row" data-entry>
++          <div class="entry-head">
++            <input type="time" name="entry_time_{{ loop.index0 }}" value="{{ e.time }}">
++            <select name="entry_type_{{ loop.index0 }}" onchange="toggleType(this)">
++              <option value="solid"  {% if e.type=='solid'  %}selected{% endif %}>Solid color</option>
++              <option value="stream" {% if e.type=='stream' %}selected{% endif %}>Stream</option>
++              <option value="images" {% if e.type=='images' %}selected{% endif %}>Images</option>
++            </select>
++            <button type="button" class="rowbtn" onclick="testEntry(this)" title="Test this entry now">&#9654;</button>
++            <button type="button" class="rowbtn danger" onclick="removeEntry(this)" title="Remove entry">&#10005;</button>
++          </div>
++          <div class="type-fields" data-for="solid" {% if e.type!='solid' %}style="display:none"{% endif %}>
++            <label>Color <input type="color" name="entry_color_{{ loop.index0 }}" value="{{ e.color if e.color else '#ff0000' }}"></label>
++          </div>
++          <div class="type-fields" data-for="stream" {% if e.type!='stream' %}style="display:none"{% endif %}>
++            <label>Streams (ctrl/cmd-click for multiple)
++              <select name="entry_streams_{{ loop.index0 }}" multiple>
++                {% for s in streams %}<option value="{{ s }}" {% if s in (e.streams or []) %}selected{% endif %}>{{ s }}</option>{% endfor %}
++              </select>
++            </label>
++            <label>Loops (0 = forever) <input type="number" name="entry_loops_{{ loop.index0 }}" value="{{ e.loops if e.loops else '' }}" min="0" style="width:100px"></label>
++          </div>
++          <div class="type-fields" data-for="images" {% if e.type!='images' %}style="display:none"{% endif %}>
++            <label>Images (ctrl/cmd-click for multiple)
++              <select name="entry_images_{{ loop.index0 }}" multiple>
++                {% for f in files %}<option value="{{ f }}" {% if f in (e.images or []) %}selected{% endif %}>{{ f }}</option>{% endfor %}
++              </select>
++            </label>
++            <div class="row">
++              <label>Mode <select name="entry_mode_{{ loop.index0 }}">
++                <option value="delay" {% if e.mode!='loops' %}selected{% endif %}>Delay (seconds each)</option>
++                <option value="loops" {% if e.mode=='loops' %}selected{% endif %}>Loops (count)</option>
++              </select></label>
++              <label>Value <input type="number" name="entry_val_{{ loop.index0 }}" value="{{ e.val if e.val else '4' }}" min="0" step="0.5"></label>
++            </div>
++          </div>
++          <label class="inline-check"><input type="checkbox" name="entry_center_{{ loop.index0 }}" {% if e.center %}checked{% endif %}> Center</label>
++        </div>
++        {% endfor %}
++      </div>
++      <div style="margin-top:.6rem">
++        <button type="button" class="btn-secondary" onclick="addEntry(this)">+ Add entry</button>
++        <button type="submit" class="btn-primary">&#128190; Save schedule</button>
++      </div>
++    </form>
++  </div>
++  {% else %}
++  <p class="muted">No schedules yet &ndash; create one below.</p>
++  {% endfor %}
++
++  <div class="card">
++    <form action="/schedules/create_schedule" method="post" style="display:flex;gap:.5rem;align-items:flex-end;flex-wrap:wrap">
++      <div style="flex:1;min-width:200px">
++        <label>New schedule name</label>
++        <input type="text" name="name" placeholder="e.g. Weekday" required>
++      </div>
++      <button type="submit" class="btn-primary">Create schedule</button>
++    </form>
++  </div>
++
++  <h2>Day-of-week assignment</h2>
++  <div class="card">
++    <p class="muted">Choose which schedule runs on each day. Leave a day as &ldquo;&mdash; none &mdash;&rdquo; to skip it.</p>
++    <form action="/schedules/weekly" method="post">
++      <div class="row">
++        {% for k in weekday_keys %}
++        <label>{{ k|title }}
++          <select name="weekly_{{ k }}">
++            <option value="">&mdash; none &mdash;</option>
++            {% for sn in sched.schedules %}
++            <option value="{{ sn }}" {% if sched.weekly.get(k) == sn %}selected{% endif %}>{{ sn }}</option>
++            {% endfor %}
++          </select>
++        </label>
++        {% endfor %}
++      </div>
++      <button type="submit" class="btn-primary">&#128190; Save weekly assignment</button>
++    </form>
++  </div>
++
++  <h2>Seasonal / holiday overrides</h2>
++  <div class="card">
++    <p class="muted">When today&rsquo;s date falls within the range (inclusive), the chosen schedule is used
++       instead of the day-of-week one. Useful for holidays.</p>
++    {% for ov in sched.overrides %}
++    <div class="entry-row">
++      <form action="/schedules/save_override" method="post">
++        <input type="hidden" name="name" value="{{ ov.name }}">
++        <div class="row">
++          <label>Name <input type="text" value="{{ ov.name }}" disabled></label>
++          <label>Schedule
++            <select name="schedule">
++              <option value="">&mdash; none &mdash;</option>
++              {% for sn in sched.schedules %}
++              <option value="{{ sn }}" {% if ov.schedule == sn %}selected{% endif %}>{{ sn }}</option>
++              {% endfor %}
++            </select>
++          </label>
++          <label>Start <input type="date" name="start" value="{{ ov.start }}" required></label>
++          <label>End <input type="date" name="end" value="{{ ov.end }}" required></label>
++        </div>
++        <button type="submit" class="btn-primary">&#128190; Save override</button>
++      </form>
++      <form action="/schedules/delete_override" method="post" style="display:inline;margin:0"
++            onsubmit="return confirm('Delete override &quot;{{ ov.name }}&quot;?')">
++        <input type="hidden" name="name" value="{{ ov.name }}">
++        <button type="submit" class="btn-danger">Delete</button>
++      </form>
++    </div>
++    {% else %}
++    <p class="muted">No overrides defined.</p>
++    {% endfor %}
++
++    <details style="margin-top:.8rem">
++      <summary style="cursor:pointer">+ Add a new override</summary>
++      <form action="/schedules/save_override" method="post" style="margin-top:.6rem">
++        <div class="row">
++          <label>Name <input type="text" name="name" placeholder="e.g. Christmas" required></label>
++          <label>Schedule
++            <select name="schedule">
++              <option value="">&mdash; none &mdash;</option>
++              {% for sn in sched.schedules %}<option value="{{ sn }}">{{ sn }}</option>{% endfor %}
++            </select>
++          </label>
++          <label>Start <input type="date" name="start" required></label>
++          <label>End <input type="date" name="end" required></label>
++        </div>
++        <button type="submit" class="btn-primary">Save override</button>
++      </form>
++    </details>
++  </div>
++
++</div>
++
++<template id="entryTemplate">
++  <div class="entry-row" data-entry data-type="solid">
++    <div class="entry-head">
++      <input type="time" name="entry_time_@IDX@">
++      <select name="entry_type_@IDX@" onchange="toggleType(this)">
++        <option value="solid" selected>Solid color</option>
++        <option value="stream">Stream</option>
++        <option value="images">Images</option>
++      </select>
++      <button type="button" class="rowbtn" onclick="testEntry(this)" title="Test this entry now">&#9654;</button>
++      <button type="button" class="rowbtn danger" onclick="removeEntry(this)" title="Remove entry">&#10005;</button>
++    </div>
++    <div class="type-fields" data-for="solid">
++      <label>Color <input type="color" name="entry_color_@IDX@" value="#ff0000"></label>
++    </div>
++    <div class="type-fields" data-for="stream" style="display:none">
++      <label>Streams (ctrl/cmd-click for multiple)
++        <select name="entry_streams_@IDX@" multiple>
++          {% for s in streams %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
++        </select>
++      </label>
++      <label>Loops (0 = forever) <input type="number" name="entry_loops_@IDX@" min="0" style="width:100px"></label>
++    </div>
++    <div class="type-fields" data-for="images" style="display:none">
++      <label>Images (ctrl/cmd-click for multiple)
++        <select name="entry_images_@IDX@" multiple>
++          {% for f in files %}<option value="{{ f }}">{{ f }}</option>{% endfor %}
++        </select>
++      </label>
++      <div class="row">
++        <label>Mode <select name="entry_mode_@IDX@">
++          <option value="delay" selected>Delay (seconds each)</option>
++          <option value="loops">Loops (count)</option>
++        </select></label>
++        <label>Value <input type="number" name="entry_val_@IDX@" value="4" min="0" step="0.5"></label>
++      </div>
++    </div>
++    <label class="inline-check"><input type="checkbox" name="entry_center_@IDX@"> Center</label>
++  </div>
++</template>
++
++<script>
++  // ===== CSRF: attach the session token to every form on this page =====
++  const CSRF_TOKEN = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
++  function withCsrf(form) {
++    if (!form.querySelector('input[name="_csrf"]')) {
++      const i = document.createElement('input');
++      i.type='hidden'; i.name='_csrf'; i.value=CSRF_TOKEN; form.appendChild(i);
++    }
++    return form;
++  }
++  document.querySelectorAll('form').forEach(withCsrf);
++
++  // ===== entry editing =====
++  function toggleType(sel) {
++    const row = sel.closest('.entry-row');
++    const t = sel.value;
++    row.querySelectorAll('.type-fields').forEach(tf => {
++      tf.style.display = (tf.getAttribute('data-for') === t) ? '' : 'none';
++    });
++    row.setAttribute('data-type', t);
++  }
++  function removeEntry(btn) {
++    const row = btn.closest('.entry-row');
++    if (row) row.remove();
++  }
++  function addEntry(btn) {
++    const form = btn.closest('form');
++    const container = form.querySelector('[data-entries]');
++    let maxIdx = -1;
++    container.querySelectorAll('input[name^="entry_time_"]').forEach(inp => {
++      const i = parseInt(inp.name.slice('entry_time_'.length), 10);
++      if (!isNaN(i) && i > maxIdx) maxIdx = i;
++    });
++    const next = maxIdx + 1;
++    const tpl = document.getElementById('entryTemplate');
++    const frag = tpl.content.cloneNode(true);
++    frag.querySelectorAll('[name]').forEach(el => { el.name = el.name.replace(/@IDX@/g, String(next)); });
++    container.appendChild(frag);
++  }
++  function testEntry(btn) {
++    const row = btn.closest('.entry-row');
++    const card = btn.closest('.schedule-card');
++    if (!row || !card) return;
++    const name = card.getAttribute('data-schedule') || '';
++    const timeInput = row.querySelector('input[name^="entry_time_"]');
++    const idx = timeInput ? timeInput.name.slice('entry_time_'.length) : '';
++    const f = document.createElement('form');
++    f.method = 'POST'; f.action = '/schedules/test';
++    f.innerHTML = '<input type="hidden" name="_csrf" value="' + CSRF_TOKEN + '">'
++                + '<input type="hidden" name="name" value="' + name.replace(/"/g, '&quot;') + '">'
++                + '<input type="hidden" name="idx" value="' + idx + '">';
++    document.body.appendChild(f);
++    f.submit();
++  }
++</script>
++</body>
++</html>

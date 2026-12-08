@@ -4,6 +4,7 @@ LED Matrix Web Controller
 Supports: image viewer, multi-image playlist, scrolling text, solid color, live preview
 """
 
+import datetime
 import glob
 import hmac
 import json
@@ -1569,11 +1570,496 @@ def _play_splash():
                 display_state.update({"mode": "idle", "start_time": None, "frames": []})
 
 
+# ============================================================================
+# Scheduling
+# ----------------------------------------------------------------------------
+# Time-of-day schedules with:
+#   * per-day-of-week assignment
+#   * seasonal / holiday overrides (a date range -> alternate schedule)
+#   * copy / delete
+#   * actions: solid color, stream, or images
+# State lives in schedules.json. A daemon thread checks the clock and triggers
+# due entries. Actions reuse the same led-image-viewer pipeline as the manual
+# Play buttons, so the live preview keeps working.
+# ============================================================================
+
+SCHEDULES_FILE = BASE_DIR / "schedules.json"
+SCHEDULER_INTERVAL = 20                 # seconds between scheduler ticks
+_scheduler_fired = set()                # "YYYY-MM-DD|schedule|idx" already run today
+_sched_lock = threading.RLock()         # guards schedules.json reads/writes
+
+WEEKDAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+ACTION_TYPES = ("solid", "stream", "images")
+
+
+def _default_schedules():
+    return {"enabled": False, "schedules": {},
+            "weekly": {k: "" for k in WEEKDAY_KEYS}, "overrides": []}
+
+
+def load_schedules() -> dict:
+    data = _default_schedules()
+    if SCHEDULES_FILE.exists():
+        try:
+            with _sched_lock:
+                raw = json.loads(SCHEDULES_FILE.read_text())
+            if isinstance(raw, dict):
+                for k in data:
+                    if k in raw:
+                        data[k] = raw[k]
+        except Exception as e:
+            log.warning("Could not read schedules.json: %s", e)
+    data["enabled"] = bool(data.get("enabled", False))
+    if not isinstance(data.get("schedules"), dict):
+        data["schedules"] = {}
+    if not isinstance(data.get("weekly"), dict):
+        data["weekly"] = {k: "" for k in WEEKDAY_KEYS}
+    for k in WEEKDAY_KEYS:
+        data["weekly"].setdefault(k, "")
+    if not isinstance(data.get("overrides"), list):
+        data["overrides"] = []
+    return data
+
+
+def save_schedules(data: dict):
+    with _sched_lock:
+        SCHEDULES_FILE.write_text(json.dumps(data, indent=2))
+
+
+def _clean_name(s) -> str:
+    s = " ".join(str(s or "").split())
+    return s[:64]
+
+
+def _norm_time(t):
+    """Normalize a time string to 24h 'HH:MM'; return None if invalid."""
+    t = str(t or "").strip()
+    for fmt in ("%H:%M", "%H:%M:%S"):
+        try:
+            return datetime.datetime.strptime(t, fmt).strftime("%H:%M")
+        except ValueError:
+            continue
+    return None
+
+
+def _valid_hex(h) -> bool:
+    h = str(h or "").lstrip("#")
+    if len(h) != 6:
+        return False
+    try:
+        int(h, 16)
+        return True
+    except ValueError:
+        return False
+
+
+def _parse_date(s):
+    try:
+        return datetime.date.fromisoformat(str(s).strip())
+    except Exception:
+        return None
+
+
+def _weekday_key(d) -> str:
+    return WEEKDAY_KEYS[d.weekday()]
+
+
+def _active_schedule_name(data: dict, now):
+    """Which schedule applies right now: seasonal override wins, else weekly."""
+    for ov in data.get("overrides", []):
+        start, end = _parse_date(ov.get("start")), _parse_date(ov.get("end"))
+        name = ov.get("schedule")
+        if start and end and name and start <= now.date() <= end:
+            if name in data.get("schedules", {}):
+                return name
+    wk = data.get("weekly", {}).get(_weekday_key(now), "")
+    if wk and wk in data.get("schedules", {}):
+        return wk
+    return None
+
+
+def _start_viewer(cmd, mode, extra_state):
+    """Kill the current process and start a new led-image-viewer run.
+    Returns (ok, message). Mirrors the manual Play routes."""
+    global current_process
+    if not LED_IMAGE_VIEWER.exists():
+        return False, "led-image-viewer not found"
+    log.info("Scheduler running: %s", " ".join(cmd))
+    kill_current()
+    try:
+        current_process = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE)
+        time.sleep(0.5)
+        if current_process.poll() is not None:
+            err = (current_process.stderr.read().decode(errors="replace").strip()
+                   if current_process.stderr else "")
+            current_process = None
+            return False, f"process exited immediately: {err[:200]}"
+        state = {"mode": mode, "start_time": time.time()}
+        state.update(extra_state)
+        display_state.update(state)
+        return True, "started"
+    except Exception as e:
+        log.exception("Scheduler failed to start viewer")
+        return False, str(e)
+
+
+def _run_scheduled_action(entry: dict):
+    """Execute one schedule entry. Returns (ok, message)."""
+    etype = str(entry.get("type", "")).strip()
+    prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
+
+    if etype == "solid":
+        color = str(entry.get("color", "#00ff00")).lstrip("#")
+        if not _valid_hex(color):
+            return False, f"invalid color #{color}"
+        r, g, b = int(color[0:2], 16), int(color[2:4], 16), int(color[4:6], 16)
+        from PIL import Image
+        tmp = UPLOAD_FOLDER / "_solid.png"
+        Image.new("RGB", (1, 1), (r, g, b)).save(tmp)
+        cmd = prefix + [str(LED_IMAGE_VIEWER)] + build_matrix_flags(None) + ["-f", str(tmp)]
+        return _start_viewer(cmd, "solid", {"color": (r, g, b), "images": [], "frames": []})
+
+    if etype == "stream":
+        streams = entry.get("streams") or []
+        if isinstance(streams, str):
+            streams = [streams]
+        streams = [Path(s).name for s in streams if s]
+        if not streams:
+            return False, "no stream selected"
+        for s in streams:
+            if not (PLAYLIST_FOLDER / s).exists():
+                return False, f"stream not found: {s}"
+        cmd = prefix + [str(LED_IMAGE_VIEWER)] + build_matrix_flags(None)
+        if entry.get("center"):
+            cmd.append("-C")
+        cmd.append("-f")
+        frames = []
+        for s in streams:
+            loops = str(entry.get("loops", "")).strip()
+            if loops and loops != "0":
+                cmd.append(f"-l{loops}")
+            p = str(PLAYLIST_FOLDER / s)
+            cmd.append(p)
+            frames.extend(_stream_frames(PLAYLIST_FOLDER / s))
+        return _start_viewer(cmd, "image", {
+            "images": [str(PLAYLIST_FOLDER / s) for s in streams],
+            "frames": frames, "wait": 1.0, "center": bool(entry.get("center"))})
+
+    if etype == "images":
+        images = entry.get("images") or []
+        if isinstance(images, str):
+            images = [images]
+        images = [Path(i).name for i in images if i]
+        if not images:
+            return False, "no images selected"
+        for i in images:
+            if not (UPLOAD_FOLDER / i).exists():
+                return False, f"image not found: {i}"
+        mode = "loops" if entry.get("mode") == "loops" else "delay"
+        val = str(entry.get("val", "4")).strip() or "4"
+        cmd = prefix + [str(LED_IMAGE_VIEWER)] + build_matrix_flags(None)
+        if entry.get("center"):
+            cmd.append("-C")
+        cmd.append("-f")
+        frames = []
+        for img in images:
+            p = str(UPLOAD_FOLDER / img)
+            if mode == "loops":
+                cmd.append(f"-l{val}")
+            else:
+                cmd.append(f"-t{val}" if _is_animated(p) else f"-w{val}")
+            cmd.append(p)
+            frames.append([p, _image_display_duration(p, mode, val)])
+        try:
+            wait = float(val)
+        except (ValueError, TypeError):
+            wait = 4.0
+        return _start_viewer(cmd, "image", {
+            "images": [str(UPLOAD_FOLDER / i) for i in images],
+            "frames": frames, "wait": wait, "center": bool(entry.get("center"))})
+
+    return False, f"unknown action type: {etype}"
+
+
+def _scheduler_tick():
+    data = load_schedules()
+    if not data.get("enabled"):
+        return
+    now = datetime.datetime.now()
+    name = _active_schedule_name(data, now)
+    if not name:
+        return
+    entries = (data["schedules"].get(name) or {}).get("entries", [])
+    hhmm = now.strftime("%H:%M")
+    daykey = now.date().isoformat()
+    due = []
+    for idx, entry in enumerate(entries):
+        if str(entry.get("time", "")).strip() != hhmm:
+            continue
+        key = f"{daykey}|{name}|{idx}"
+        if key in _scheduler_fired:
+            continue
+        _scheduler_fired.add(key)
+        due.append((idx, entry))
+    # bound memory: drop keys from previous days
+    for k in list(_scheduler_fired):
+        if not k.startswith(daykey + "|"):
+            _scheduler_fired.discard(k)
+    for idx, entry in due:
+        try:
+            ok, msg = _run_scheduled_action(entry)
+            log.info("Scheduler fired '%s' entry #%d (%s): %s",
+                     name, idx, entry.get("type"), msg)
+        except Exception:
+            log.exception("Scheduler action error")
+
+
+def _scheduler_loop():
+    log.info("Scheduler thread started (interval %ss)", SCHEDULER_INTERVAL)
+    while True:
+        try:
+            _scheduler_tick()
+        except Exception:
+            log.exception("Scheduler tick error")
+        time.sleep(SCHEDULER_INTERVAL)
+
+
+# ---------------------------------------------------------------------------
+# Schedule management routes (all POSTs are CSRF-guarded by _security_guard)
+# ---------------------------------------------------------------------------
+
+@app.route("/schedules")
+def schedules_page():
+    data = load_schedules()
+    files = sorted(f.name for f in UPLOAD_FOLDER.iterdir()
+                   if f.is_file() and not f.name.startswith("_"))
+    streams = sorted(p.name for p in PLAYLIST_FOLDER.glob("*.stream"))
+    now = datetime.datetime.now()
+    return render_template("schedules.html",
+                           sched=data, files=files, streams=streams,
+                           weekday_keys=WEEKDAY_KEYS,
+                           active_schedule=_active_schedule_name(data, now),
+                           now_hhmm=now.strftime("%H:%M"),
+                           auth_required=bool(WEB_PASSWORD),
+                           logged_in=bool(session.get("authed")))
+
+
+@app.route("/schedules/toggle", methods=["POST"])
+def schedules_toggle():
+    data = load_schedules()
+    data["enabled"] = not data.get("enabled", False)
+    save_schedules(data)
+    flash(f"Scheduler {'enabled' if data['enabled'] else 'disabled'}", "success")
+    return redirect(url_for("schedules_page"))
+
+
+@app.route("/schedules/create_schedule", methods=["POST"])
+def schedules_create_schedule():
+    data = load_schedules()
+    name = _clean_name(request.form.get("name", ""))
+    if not name:
+        flash("Schedule name is required", "error")
+    elif name in data["schedules"]:
+        flash(f"Schedule '{name}' already exists", "error")
+    else:
+        data["schedules"][name] = {"entries": []}
+        save_schedules(data)
+        flash(f"Created schedule '{name}'", "success")
+    return redirect(url_for("schedules_page"))
+
+
+@app.route("/schedules/save_schedule", methods=["POST"])
+def schedules_save_schedule():
+    data = load_schedules()
+    name = _clean_name(request.form.get("name", ""))
+    if not name:
+        flash("Schedule name is required", "error")
+        return redirect(url_for("schedules_page"))
+
+    idxs = set()
+    for key in request.form.keys():
+        if key.startswith("entry_time_"):
+            try:
+                idxs.add(int(key[len("entry_time_"):]))
+            except ValueError:
+                pass
+
+    entries, errors = [], []
+    for i in sorted(idxs):
+        t = _norm_time(request.form.get(f"entry_time_{i}", ""))
+        raw_t = str(request.form.get(f"entry_time_{i}", "")).strip()
+        if not raw_t:
+            continue
+        if not t:
+            errors.append(f"entry '{raw_t}': invalid time")
+            continue
+        etype = str(request.form.get(f"entry_type_{i}", "")).strip()
+        if etype not in ACTION_TYPES:
+            errors.append(f"entry {t}: unknown type '{etype}'")
+            continue
+        entry = {"time": t, "type": etype}
+        if etype == "solid":
+            color = str(request.form.get(f"entry_color_{i}", "")).strip()
+            if not _valid_hex(color):
+                errors.append(f"entry {t}: invalid color")
+                continue
+            entry["color"] = "#" + color.lstrip("#").lower()
+        elif etype == "stream":
+            sels = [Path(s).name for s in request.form.getlist(f"entry_streams_{i}") if s]
+            if not sels:
+                errors.append(f"entry {t}: select at least one stream")
+                continue
+            for s in sels:
+                if not (PLAYLIST_FOLDER / s).exists():
+                    errors.append(f"entry {t}: stream not found: {s}")
+            entry["streams"] = sels
+            entry["center"] = request.form.get(f"entry_center_{i}") == "on"
+            loops = str(request.form.get(f"entry_loops_{i}", "")).strip()
+            if loops and loops != "0":
+                entry["loops"] = loops
+        elif etype == "images":
+            sels = [Path(s).name for s in request.form.getlist(f"entry_images_{i}") if s]
+            if not sels:
+                errors.append(f"entry {t}: select at least one image")
+                continue
+            for s in sels:
+                if not (UPLOAD_FOLDER / s).exists():
+                    errors.append(f"entry {t}: image not found: {s}")
+            entry["images"] = sels
+            entry["mode"] = "loops" if request.form.get(f"entry_mode_{i}") == "loops" else "delay"
+            entry["val"] = str(request.form.get(f"entry_val_{i}", "4")).strip() or "4"
+            entry["center"] = request.form.get(f"entry_center_{i}") == "on"
+        entries.append(entry)
+
+    if errors:
+        for e in errors:
+            flash(e, "error")
+        flash("Schedule not saved (fix the errors above)", "error")
+        return redirect(url_for("schedules_page"))
+
+    data["schedules"][name] = {"entries": entries}
+    save_schedules(data)
+    flash(f"Saved schedule '{name}' ({len(entries)} "
+          f"{'entry' if len(entries) == 1 else 'entries'})", "success")
+    return redirect(url_for("schedules_page"))
+
+
+@app.route("/schedules/delete_schedule", methods=["POST"])
+def schedules_delete_schedule():
+    data = load_schedules()
+    name = _clean_name(request.form.get("name", ""))
+    if name in data["schedules"]:
+        del data["schedules"][name]
+        for k in WEEKDAY_KEYS:
+            if data["weekly"].get(k) == name:
+                data["weekly"][k] = ""
+        for ov in data["overrides"]:
+            if ov.get("schedule") == name:
+                ov["schedule"] = ""
+        save_schedules(data)
+        flash(f"Deleted schedule '{name}'", "success")
+    else:
+        flash("Schedule not found", "error")
+    return redirect(url_for("schedules_page"))
+
+
+@app.route("/schedules/copy_schedule", methods=["POST"])
+def schedules_copy_schedule():
+    import copy as _copy
+    data = load_schedules()
+    src = _clean_name(request.form.get("source", ""))
+    dst = _clean_name(request.form.get("new_name", ""))
+    if src not in data["schedules"]:
+        flash("Source schedule not found", "error")
+    elif not dst:
+        flash("New name is required", "error")
+    elif dst in data["schedules"]:
+        flash(f"Schedule '{dst}' already exists", "error")
+    else:
+        data["schedules"][dst] = _copy.deepcopy(data["schedules"][src])
+        save_schedules(data)
+        flash(f"Copied '{src}' to '{dst}'", "success")
+    return redirect(url_for("schedules_page"))
+
+
+@app.route("/schedules/weekly", methods=["POST"])
+def schedules_weekly():
+    data = load_schedules()
+    for k in WEEKDAY_KEYS:
+        v = _clean_name(request.form.get(f"weekly_{k}", ""))
+        data["weekly"][k] = v if (v == "" or v in data["schedules"]) else ""
+    save_schedules(data)
+    flash("Weekly schedule assignment saved", "success")
+    return redirect(url_for("schedules_page"))
+
+
+@app.route("/schedules/save_override", methods=["POST"])
+def schedules_save_override():
+    data = load_schedules()
+    name = _clean_name(request.form.get("name", ""))
+    start = str(request.form.get("start", "")).strip()
+    end = str(request.form.get("end", "")).strip()
+    sched = _clean_name(request.form.get("schedule", ""))
+    sd, ed = _parse_date(start), _parse_date(end)
+    if not name or not sd or not ed:
+        flash("Override needs a name and valid start/end dates", "error")
+    elif sd > ed:
+        flash("Override start date is after its end date", "error")
+    elif sched and sched not in data["schedules"]:
+        flash("Selected schedule does not exist", "error")
+    else:
+        ov = {"name": name, "start": start, "end": end, "schedule": sched}
+        for i, existing in enumerate(data["overrides"]):
+            if existing.get("name") == name:
+                data["overrides"][i] = ov
+                break
+        else:
+            data["overrides"].append(ov)
+        save_schedules(data)
+        flash("Seasonal override saved", "success")
+    return redirect(url_for("schedules_page"))
+
+
+@app.route("/schedules/delete_override", methods=["POST"])
+def schedules_delete_override():
+    data = load_schedules()
+    name = _clean_name(request.form.get("name", ""))
+    before = len(data["overrides"])
+    data["overrides"] = [o for o in data["overrides"] if o.get("name") != name]
+    save_schedules(data)
+    removed = len(data["overrides"]) < before
+    flash("Override deleted" if removed else "Override not found",
+          "success" if removed else "error")
+    return redirect(url_for("schedules_page"))
+
+
+@app.route("/schedules/test", methods=["POST"])
+def schedules_test():
+    data = load_schedules()
+    name = _clean_name(request.form.get("name", ""))
+    try:
+        idx = int(request.form.get("idx", "-1"))
+    except ValueError:
+        idx = -1
+    entries = (data["schedules"].get(name) or {}).get("entries", [])
+    if idx < 0 or idx >= len(entries):
+        flash("Entry not found", "error")
+        return redirect(url_for("schedules_page"))
+    ok, msg = _run_scheduled_action(entries[idx])
+    flash(("Test started: " if ok else "Test failed: ") + msg,
+          "success" if ok else "error")
+    return redirect(url_for("index"))
+
+
 if __name__ == "__main__":
     # Play splash screen in background (don't block web server startup)
     def _startup_splash():
         time.sleep(2)  # wait for Flask to be ready
         _play_splash()
     threading.Thread(target=_startup_splash, daemon=True).start()
+
+    # Start the scheduling daemon (checks the clock and fires due entries)
+    threading.Thread(target=_scheduler_loop, daemon=True).start()
 
     app.run(host=BIND_HOST, port=BIND_PORT, debug=False)
